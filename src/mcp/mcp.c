@@ -3842,8 +3842,6 @@ char *cbm_mcp_index_run_supervised_path(const char *root_path) {
     return index_run_supervised_path(NULL, root_path);
 }
 
-bool cbm_path_within_root(const char *root_path, const char *abs_path); /* defined below */
-
 static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
     /* Supervisor gate: run the index in a crash/hang-isolating worker subprocess
      * unless this process IS the worker or the kill switch (CBM_INDEX_SUPERVISOR=0)
@@ -6044,6 +6042,13 @@ static void *update_check_thread(void *arg) {
 
 static void start_update_check(cbm_mcp_server_t *srv) {
     if (srv->update_checked) {
+        return;
+    }
+    /* Opt-out: an operator who does not want the startup GitHub version check
+     * (air-gapped / privacy-sensitive deployments) sets CBM_NO_UPDATE_CHECK.
+     * Mark the check done and return before spawning the network thread. */
+    if (getenv("CBM_NO_UPDATE_CHECK")) {
+        srv->update_checked = true;
         return;
     }
     srv->update_checked = true; /* prevent double-launch */

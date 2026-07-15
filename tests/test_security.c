@@ -12,6 +12,8 @@
 #include <cypher/cypher.h>
 #include "../src/foundation/str_util.h"
 #include "../src/foundation/compat_fs.h"
+#include "../src/foundation/platform.h" /* cbm_file_exists — M1 fsmonitor marker check */
+#include "test_helpers.h"               /* th_mktempdir / th_write_file — M1 repo fixture */
 #ifdef _WIN32
 #include "../src/foundation/compat_fs_internal.h"
 #include "../src/foundation/win_utf8.h"
@@ -618,10 +620,97 @@ TEST(popen_isolates_listening_socket) {
 #endif /* _WIN32 */
 
 /* ══════════════════════════════════════════════════════════════════
+ *  M1 — UNTRUSTED-GIT RCE via repo-local core.fsmonitor
+ *
+ *  cbm shells out to git over indexed (attacker-controlled) repositories through
+ *  the single chokepoint cbm_popen(). A hostile repo can set core.fsmonitor=<cmd>
+ *  in its .git/config; git execs that command during `git status` index-refresh —
+ *  arbitrary code execution. The fix injects a GIT_CONFIG_KEY/VALUE overlay into
+ *  the child environment (established once from cbm_popen) that overrides the
+ *  repo-local core.fsmonitor to empty, so it never runs. This test plants a
+ *  sentinel fsmonitor that touches a marker file, runs `git status` THROUGH
+ *  cbm_popen (mirrors watcher.c:159), and asserts the marker is NEVER created —
+ *  while git still ran (porcelain output present), proving the hook was
+ *  neutralized rather than git simply failing to run.
+ * ══════════════════════════════════════════════════════════════════ */
+
+TEST(popen_neutralizes_repo_local_fsmonitor) {
+#ifdef _WIN32
+    SKIP_PLATFORM("POSIX-only: sentinel fsmonitor is a /bin/sh script");
+#else
+    /* git must be available to init a repo (mirrors test_httpd.c's git guard). */
+    if (system("git --version >/dev/null 2>&1") != 0) {
+        SKIP_PLATFORM("git not available");
+    }
+
+    char *repo = th_mktempdir("cbm_fsmon");
+    if (!repo)
+        FAIL("th_mktempdir returned NULL");
+
+    char marker[512];
+    snprintf(marker, sizeof(marker), "%s/PWNED", repo);
+
+    /* Sentinel fsmonitor hook: touch the marker, ignore git's version/token args. */
+    char sentinel[512];
+    snprintf(sentinel, sizeof(sentinel), "%s/sentinel.sh", repo);
+    char script[1200];
+    snprintf(script, sizeof(script), "#!/bin/sh\ntouch \"%s\"\nexit 0\n", marker);
+    if (th_write_file(sentinel, script) != 0) {
+        th_cleanup(repo);
+        FAIL("failed to write sentinel script");
+    }
+    th_make_executable(sentinel);
+
+    /* Init the repo, wire the hostile repo-local config, and leave an untracked
+     * file so `git status` has something to report (evidence that git ran). */
+    char cmd[2048];
+    snprintf(cmd, sizeof(cmd),
+             "git -C \"%s\" init -q && "
+             "git -C \"%s\" config core.fsmonitor \"%s\" && "
+             "printf x > \"%s/untracked.txt\"",
+             repo, repo, sentinel, repo);
+    if (system(cmd) != 0) {
+        th_cleanup(repo);
+        SKIP_PLATFORM("git init/config failed");
+    }
+
+    /* Run `git status` through the FIXED chokepoint and drain its output. */
+    char gitcmd[1024];
+    snprintf(gitcmd, sizeof(gitcmd), "git -C \"%s\" status --porcelain 2>/dev/null", repo);
+    FILE *fp = cbm_popen(gitcmd, "r");
+    if (!fp) {
+        th_cleanup(repo);
+        FAIL("cbm_popen returned NULL");
+    }
+    char out[4096];
+    size_t total = 0, r;
+    while (total < sizeof(out) - 1 &&
+           (r = fread(out + total, 1, sizeof(out) - 1 - total, fp)) > 0) {
+        total += r;
+    }
+    out[total] = '\0';
+    cbm_pclose(fp);
+
+    bool marker_created = cbm_file_exists(marker);
+    bool git_ran = strstr(out, "untracked.txt") != NULL;
+    th_cleanup(repo);
+
+    /* Green: the fsmonitor hook was neutralized — the marker was never created. */
+    ASSERT_FALSE(marker_created);
+    /* …and git actually ran, so the green above is real (not git failing to run). */
+    ASSERT_TRUE(git_ran);
+    PASS();
+#endif
+}
+
+/* ══════════════════════════════════════════════════════════════════
  *  SUITE
  * ══════════════════════════════════════════════════════════════════ */
 
 SUITE(security) {
+    /* Git subprocess hardening (M1: repo-local core.fsmonitor RCE) */
+    RUN_TEST(popen_neutralizes_repo_local_fsmonitor);
+
     /* Shell injection prevention */
     RUN_TEST(shell_rejects_single_quote);
     RUN_TEST(shell_rejects_dollar_subst);

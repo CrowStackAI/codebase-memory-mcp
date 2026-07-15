@@ -82,6 +82,10 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#ifndef _WIN32
+#include <sys/wait.h> /* fork/waitpid crash-isolation for the AST-recursion depth guards (I2 M2) */
+#include <unistd.h>
+#endif
 
 /* ── Helpers ──────────────────────────────────────────────────────────────── */
 
@@ -1258,8 +1262,113 @@ TEST(csharp_local_name_last_segment) {
  * SUITE declaration — do NOT register in test_main.c; the main workstream will
  * ═══════════════════════════════════════════════════════════════════════════ */
 
+/* ═══════════════════════════════════════════════════════════════════════════
+ * SECURITY: AST-recursion depth guards (I2 — M2)
+ * A hostile deeply-nested source file previously drove uncapped recursive AST
+ * walks (r_collect_imports over the whole tree; find_first_descendant_of over a
+ * searched subtree) until the indexing worker's stack overflowed (SIGSEGV).
+ * Each test extracts such a file in a forked child so a crash fails the test
+ * instead of taking down the runner.
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/* Build a heap string; caller frees. */
+static char *make_nested(const char *prefix, char open, const char *mid, char close, int depth,
+                         const char *suffix) {
+    size_t cap = strlen(prefix) + strlen(mid) + strlen(suffix) + (size_t)depth * 2 + 16;
+    char *s = malloc(cap);
+    if (!s) return NULL;
+    size_t off = 0;
+    off += (size_t)snprintf(s + off, cap - off, "%s", prefix);
+    for (int i = 0; i < depth; i++) s[off++] = open;
+    off += (size_t)snprintf(s + off, cap - off, "%s", mid);
+    for (int i = 0; i < depth; i++) s[off++] = close;
+    off += (size_t)snprintf(s + off, cap - off, "%s", suffix);
+    s[off] = '\0';
+    return s;
+}
+
+/* Extract `src` for `lang`/`path` in a forked child; return 1 if the child was
+ * killed by a signal (crash), 0 on clean exit. */
+static int extract_crashes(const char *src, CBMLanguage lang, const char *path) {
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid == 0) {
+        CBMFileResult *r = do_extract(src, lang, path);
+        if (r) cbm_free_result(r);
+        _exit(0); /* reached only if extraction did not overflow the stack */
+    }
+    if (pid < 0) return 1;
+    int status = 0;
+    (void)waitpid(pid, &status, 0);
+    /* A crash under ASan _exit(1)s WITHOUT raising a signal, so WIFSIGNALED alone misses it.
+     * The clean path always _exit(0)s — treat any signal or nonzero exit as a crash. */
+    return (WIFSIGNALED(status) || !WIFEXITED(status) || WEXITSTATUS(status) != 0) ? 1 : 0;
+}
+
+/* M2: r_collect_imports walks the entire R AST. A deeply-nested expression
+ * previously recursed until the stack overflowed. NOTE: a nested-PAREN chain
+ * (x <- (((…))) ) is a linear single-named-child spine, which the compiler
+ * tail-call-optimizes at -O1+, so it can NOT be driven to overflow. A
+ * left-associative binary chain (a+a+a+…) instead builds a left-deep tree
+ * whose lhs recursion is NON-tail (the rhs sibling follows in the child loop),
+ * defeating TCO — that reliably overflows the unbounded walk pre-fix and is
+ * cleanly bounded (depth cap 128) post-fix. */
+TEST(r_deep_nesting_bounded) {
+#ifdef _WIN32
+    SKIP_PLATFORM("fork crash-isolation is POSIX-only; the depth cap is platform-agnostic");
+#else
+    /* The depth cap being tested only matters at a nesting deep enough to
+     * overflow the stack without it (tens of thousands of levels); tree-sitter
+     * PARSING that huge input is pathologically slow under ASan (upstream of the
+     * cap, so unreducible). Gate behind CBM_RUN_SLOW_TESTS so routine runs stay
+     * fast; run it on demand to exercise the guard. */
+    if (!getenv("CBM_RUN_SLOW_TESTS")) {
+        SKIP_SLOW("deep-nesting R stress: tree-sitter parse of a 200k-term expr is slow under ASan; set CBM_RUN_SLOW_TESTS=1");
+    }
+    const int n = 200000;
+    size_t cap = (size_t)n * 2 + 32;
+    char *src = malloc(cap);
+    ASSERT_NOT_NULL(src);
+    size_t off = 0;
+    off += (size_t)snprintf(src + off, cap - off, "x <- a");
+    for (int i = 0; i < n; i++) off += (size_t)snprintf(src + off, cap - off, "+a");
+    off += (size_t)snprintf(src + off, cap - off, "\n");
+    src[off] = '\0';
+    int crashed = extract_crashes(src, CBM_LANG_R, "deep.R");
+    free(src);
+    if (crashed) FAIL("deeply-nested R binary chain crashed extraction — r_collect_imports stack overflow");
+    PASS();
+#endif
+}
+
+/* M2: parse_starlark_imports calls find_first_descendant_of on a load()'s
+ * argument subtree. Deeply-nested arguments previously recursed the DFS until
+ * the stack overflowed. */
+TEST(starlark_deep_args_bounded) {
+#ifdef _WIN32
+    SKIP_PLATFORM("fork crash-isolation is POSIX-only; the depth cap is platform-agnostic");
+#else
+    /* Same as r_deep_nesting_bounded: the guard only matters at a depth that
+     * overflows the stack, and tree-sitter parsing that huge nesting is slow
+     * under ASan. Gate behind CBM_RUN_SLOW_TESTS. */
+    if (!getenv("CBM_RUN_SLOW_TESTS")) {
+        SKIP_SLOW("deep-nesting Starlark stress: tree-sitter parse of 60k-deep nesting is slow under ASan; set CBM_RUN_SLOW_TESTS=1");
+    }
+    char *src = make_nested("load(", '(', "\"m\"", ')', 60000, ")\n");
+    ASSERT_NOT_NULL(src);
+    int crashed = extract_crashes(src, CBM_LANG_STARLARK, "BUILD.bazel");
+    free(src);
+    if (crashed) FAIL("deeply-nested Starlark crashed extraction — find_first_descendant_of overflow");
+    PASS();
+#endif
+}
+
 SUITE(extraction_imports) {
     cbm_init();
+
+    /* Security: AST-recursion depth guards (I2 — M2) */
+    RUN_TEST(r_deep_nesting_bounded);
+    RUN_TEST(starlark_deep_args_bounded);
 
     /* Working languages — all expected GREEN (regression guards) */
     RUN_TEST(go_import_table);

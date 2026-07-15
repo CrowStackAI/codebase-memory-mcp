@@ -166,6 +166,36 @@ download_binary() {
     local tmpdir="$CLEANUP_DIR"
 
     fetch "$url" "$tool" > "${tmpdir}/${asset}"
+
+    # Checksum verification — verify-or-die. A missing precondition (no checksums
+    # file, no matching entry, no SHA tool) must ABORT, not install unverified.
+    local checksum_url="https://github.com/${REPO}/releases/download/${tag}/checksums.txt"
+    if ! fetch "$checksum_url" "$tool" > "${tmpdir}/checksums.txt" 2>/dev/null || [ ! -s "${tmpdir}/checksums.txt" ]; then
+        die "Failed to fetch checksums from ${checksum_url} — cannot verify download."
+    fi
+    local expected actual
+    # Fixed-string, separator-anchored match: sha256sum writes "<hash>  <file>"
+    # (two spaces), so anchor on "  $asset" to select exactly that file's line and
+    # avoid a regex/substring match against a different asset name.
+    expected=$(grep -F -- "  $asset" "${tmpdir}/checksums.txt" | awk '{print $1}')
+    if [ -z "$expected" ]; then
+        die "No checksum entry for ${asset} in checksums.txt — cannot verify download."
+    fi
+    if command -v sha256sum &>/dev/null; then
+        actual=$(sha256sum "${tmpdir}/${asset}" | awk '{print $1}')
+    elif command -v shasum &>/dev/null; then
+        actual=$(shasum -a 256 "${tmpdir}/${asset}" | awk '{print $1}')
+    else
+        die "No sha256sum or shasum available — cannot verify download."
+    fi
+    if [ "$expected" != "$actual" ]; then
+        fail "CHECKSUM MISMATCH — download may be corrupted!"
+        info "expected: $expected"
+        info "actual:   $actual"
+        exit 1
+    fi
+    ok "Checksum verified"
+
     tar -xzf "${tmpdir}/${asset}" -C "$tmpdir"
 
     mkdir -p "$INSTALL_DIR"

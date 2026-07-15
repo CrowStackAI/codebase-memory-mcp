@@ -170,6 +170,19 @@ static BOOL CALLBACK cbm_popen_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)param;
     (void)ctx;
     InitializeCriticalSection(&g_popen_lock);
+    /* Neutralize repo-local git config (core.fsmonitor / repo hooks) that a
+     * hostile indexed repo could use to exec arbitrary commands when cbm shells
+     * out to git. The GIT_CONFIG_KEY/VALUE overlay (not GIT_CONFIG_NOSYSTEM,
+     * which only disables *system* config) overrides repo-local `.git/config`
+     * and is inherited by the nested git of `submodule foreach`. Harmless to
+     * non-git children. Set once here via the InitOnce that already guards
+     * popen setup; the isolated spawn inherits this environment. */
+    _putenv_s("GIT_CONFIG_NOSYSTEM", "1");
+    _putenv_s("GIT_CONFIG_COUNT", "2");
+    _putenv_s("GIT_CONFIG_KEY_0", "core.fsmonitor");
+    _putenv_s("GIT_CONFIG_VALUE_0", "");
+    _putenv_s("GIT_CONFIG_KEY_1", "core.hooksPath");
+    _putenv_s("GIT_CONFIG_VALUE_1", "/dev/null");
     return TRUE;
 }
 
@@ -584,6 +597,7 @@ int cbm_exec_no_shell(const char *const *argv) {
 
 #include <dirent.h>
 #include <errno.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -644,7 +658,35 @@ void cbm_closedir(cbm_dir_t *d) {
     }
 }
 
+/* Neutralize repo-local git config that can execute arbitrary commands when cbm
+ * shells out to git inside an indexed (attacker-controlled) repository. A hostile
+ * `.git/config` setting core.fsmonitor=<cmd> — or a repo hook — would otherwise be
+ * exec'd by git. We inject the override into the process ENVIRONMENT (not `-c`
+ * flags) so it (a) overrides repo-local `.git/config`, and (b) is inherited by the
+ * nested git that `submodule foreach` spawns, which `-c` would not reach. The
+ * GIT_CONFIG_KEY/VALUE overlay — not GIT_CONFIG_NOSYSTEM, which only disables
+ * *system* config — is what actually wins over repo-local config. Harmless to
+ * non-git children (curl/grep/…), which ignore GIT_* vars. Values are fixed and
+ * never mutated; pthread_once establishes them exactly once and blocks every other
+ * cbm_popen caller until the setenv sequence is complete, so no child is forked
+ * while `environ` is being modified.
+ *
+ * NOTE: the GIT_CONFIG_COUNT/KEY/VALUE overlay requires git >= 2.31 (Mar 2021);
+ * on older git it is silently ignored and this hardening FAILS OPEN. Supported
+ * cbm environments ship git >= 2.43. A git-version floor check belongs in the
+ * deploy path (sync-codebase-memory-fork.sh) — tracked in I5. */
+static void cbm_git_harden_env_once(void) {
+    setenv("GIT_CONFIG_NOSYSTEM", "1", 1);
+    setenv("GIT_CONFIG_COUNT", "2", 1);
+    setenv("GIT_CONFIG_KEY_0", "core.fsmonitor", 1);
+    setenv("GIT_CONFIG_VALUE_0", "", 1);
+    setenv("GIT_CONFIG_KEY_1", "core.hooksPath", 1);
+    setenv("GIT_CONFIG_VALUE_1", "/dev/null", 1);
+}
+
 FILE *cbm_popen(const char *cmd, const char *mode) {
+    static pthread_once_t git_harden_once = PTHREAD_ONCE_INIT;
+    pthread_once(&git_harden_once, cbm_git_harden_env_once);
     return popen(cmd, mode);
 }
 

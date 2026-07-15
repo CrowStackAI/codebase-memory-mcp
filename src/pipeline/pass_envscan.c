@@ -8,6 +8,7 @@
  * Port of internal/pipeline/envscan.go:ScanProjectEnvURLs().
  */
 #include "foundation/constants.h"
+#include "foundation/str_util.h"
 
 enum {
     ENV_REGEX_MAX = 5,
@@ -347,6 +348,8 @@ static int scan_env_file(const char *full_path, const char *rel, file_type_t ft,
         if (cbm_is_secret_binding(key, value) || cbm_is_secret_value(value)) {
             continue;
         }
+        /* Never persist credentials embedded in the URL authority. */
+        cbm_strip_url_userinfo(value);
 
         strncpy(out[count].key, key, sizeof(out[count].key) - 1);
         out[count].key[sizeof(out[count].key) - SKIP_ONE] = '\0';

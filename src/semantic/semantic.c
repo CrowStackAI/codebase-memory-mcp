@@ -569,10 +569,24 @@ void cbm_sem_corpus_add_doc(cbm_sem_corpus_t *corpus, const char **tokens, int c
     }
     int doc_idx = corpus->doc_count++;
     corpus->doc_token_ids[doc_idx] = malloc((size_t)count * sizeof(int));
+    if (!corpus->doc_token_ids[doc_idx]) {
+        /* OOM: record an empty doc (ids=NULL, count=0), matching the empty-doc
+         * convention used by the parallel builder. */
+        corpus->doc_token_counts[doc_idx] = 0;
+        return;
+    }
     corpus->doc_token_counts[doc_idx] = count;
 
     /* Per-doc unique set for IDF */
     int *seen = calloc((size_t)corpus->entry_cap + (size_t)count + CORPUS_INIT_CAP, sizeof(int));
+    if (!seen) {
+        /* OOM: record an empty doc (ids=NULL, count=0), matching the empty-doc
+         * convention used by the malloc guard above. */
+        free(corpus->doc_token_ids[doc_idx]);
+        corpus->doc_token_ids[doc_idx] = NULL;
+        corpus->doc_token_counts[doc_idx] = 0;
+        return;
+    }
     int seen_count = 0;
 
     for (int i = 0; i < count; i++) {
@@ -631,6 +645,12 @@ static void batch_resolve_one_doc(batch_resolve_ctx_t *bc, int doc_index, int *s
         return;
     }
     int *ids = malloc((size_t)count * sizeof(int));
+    if (!ids) {
+        /* OOM: mirror the count<=0 empty-doc path above. */
+        bc->corpus->doc_token_ids[doc_index] = NULL;
+        bc->corpus->doc_token_counts[doc_index] = 0;
+        return;
+    }
     bc->corpus->doc_token_ids[doc_index] = ids;
     bc->corpus->doc_token_counts[doc_index] = count;
 

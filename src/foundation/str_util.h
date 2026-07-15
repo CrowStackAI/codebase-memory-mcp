@@ -86,4 +86,14 @@ bool cbm_validate_project_name(const char *name);
  * If buf is too small, output is truncated but always NUL-terminated. */
 int cbm_json_escape(char *buf, int bufsize, const char *src);
 
+/* Remove any "user[:password]@" userinfo from a "scheme://authority[/path]" URL,
+ * editing the NUL-terminated buffer in place, so credentials embedded in a URL
+ * (e.g. https://user:pass@host/path) are never persisted or echoed. Splits the
+ * userinfo at the LAST '@' before the path (WHATWG/curl semantics), so a password
+ * that itself contains '@' (https://user:p@ss@host/path) is fully stripped rather
+ * than partially leaked. Left unchanged: no "://" (scp-style / opaque), an '@'
+ * that sits in the path (after the authority), and an empty authority
+ * (https:///x). All bounds are derived from the buffer contents; no OOB access. */
+void cbm_strip_url_userinfo(char *buf);
+
 #endif /* CBM_STR_UTIL_H */

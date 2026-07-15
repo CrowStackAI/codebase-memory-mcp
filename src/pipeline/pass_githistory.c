@@ -275,6 +275,9 @@ int cbm_compute_change_coupling(const cbm_commit_files_t *commits, int commit_co
                 (*val)++;
             } else {
                 int *nv = malloc(sizeof(int));
+                if (!nv) {
+                    continue; /* OOM: skip this file's count */
+                }
                 *nv = SKIP_ONE;
                 cbm_ht_set(file_counts, strdup(commits[c].files[i]), nv);
             }
@@ -293,6 +296,9 @@ int cbm_compute_change_coupling(const cbm_commit_files_t *commits, int commit_co
                 size_t lb = strlen(b);
                 size_t pk_len = la + SKIP_ONE + lb + SKIP_ONE;
                 char *pk = malloc(pk_len);
+                if (!pk) {
+                    continue; /* OOM: skip this file pair */
+                }
                 memcpy(pk, a, la);
                 pk[la] = '\x01';
                 memcpy(pk + la + SKIP_ONE, b, lb + SKIP_ONE);
@@ -306,14 +312,23 @@ int cbm_compute_change_coupling(const cbm_commit_files_t *commits, int commit_co
                     }
                     free(pk);
                 } else {
+                    /* pair_counts takes ownership of pk; pair_timestamps needs
+                     * its own copy. Allocate all three up front so a partial OOM
+                     * leaves no half-inserted state — on failure free everything
+                     * (including pk, owned here) and skip the pair. */
                     int *nv = malloc(sizeof(int));
-                    *nv = SKIP_ONE;
-                    /* pair_counts takes ownership of pk; pair_timestamps
-                     * needs its own copy. */
                     char *pk2 = malloc(pk_len);
+                    long long *nts = malloc(sizeof(long long));
+                    if (!nv || !pk2 || !nts) {
+                        free(nv);
+                        free(pk2);
+                        free(nts);
+                        free(pk);
+                        continue;
+                    }
+                    *nv = SKIP_ONE;
                     memcpy(pk2, pk, pk_len);
                     cbm_ht_set(pair_counts, pk, nv);
-                    long long *nts = malloc(sizeof(long long));
                     *nts = commits[c].timestamp;
                     cbm_ht_set(pair_timestamps, pk2, nts);
                 }
@@ -410,8 +425,10 @@ int cbm_pipeline_githistory_compute(const char *repo_path, cbm_githistory_result
                     ft_arr[new_idx].change_count = 1;
                     ft_arr[new_idx].last_modified = cf[c].timestamp;
                     int *nidx = malloc(sizeof(int));
-                    *nidx = new_idx;
-                    cbm_ht_set(file_idx, strdup(fp), nidx);
+                    if (nidx) {
+                        *nidx = new_idx;
+                        cbm_ht_set(file_idx, strdup(fp), nidx);
+                    }
                 }
             }
         }

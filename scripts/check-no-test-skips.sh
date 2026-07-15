@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # check-no-test-skips.sh — Enforce the no-skips test policy in the lint phase.
 #
-# Every test must PASS or FAIL. The ONLY tolerable skip is a genuinely
-# platform-specific test that cannot run on the current OS (e.g. a Windows-only
-# test on macOS); those must use the SKIP_PLATFORM() macro (or #ifdef
-# compile-gating). A plain SKIP() — or any direct tf_skip_count manipulation —
-# in a test source means a setup/environment/resource failure is being hidden
-# instead of surfaced as a failure. That fails this check.
+# Every test must PASS or FAIL. Two sanctioned skip categories exist:
+#   - SKIP_PLATFORM() — a genuinely platform-specific test that cannot run on the
+#     current OS (e.g. a Windows-only test on macOS); prefer #ifdef compile-gating.
+#   - SKIP_SLOW()     — a correct test too EXPENSIVE for the routine suite (e.g. a
+#     deep-nesting DoS-guard whose huge hostile input is pathologically slow to
+#     parse under ASan); gated behind the CBM_RUN_SLOW_TESTS env var and run on
+#     demand. Neither macro matches the forbidden `SKIP(` pattern below.
+# A plain SKIP() — or any direct tf_skip_count manipulation — in a test source
+# means a setup/environment/resource failure is being hidden instead of surfaced
+# as a failure. That fails this check.
 #
 # Rationale: a test that cannot establish its preconditions has FAILED, not been
 # "skipped". Convert such SKIP() to FAIL("reason").
@@ -38,8 +42,9 @@ if [ "$violations" -gt 0 ]; then
     echo "[no-skips] FAIL: $violations violation(s). Tests must pass or fail."
     echo "  setup / environment / resource failures  ->  FAIL(\"reason\")"
     echo "  genuinely platform-specific tests         ->  SKIP_PLATFORM(\"reason\") or #ifdef"
+    echo "  correct-but-too-slow tests                ->  SKIP_SLOW(\"reason\") gated on CBM_RUN_SLOW_TESTS"
     exit 1
 fi
 
-echo "[no-skips] OK — no forbidden skips in tests/*.c (SKIP_PLATFORM allowed for platform-only tests)"
+echo "[no-skips] OK — no forbidden skips in tests/*.c (SKIP_PLATFORM + SKIP_SLOW allowed)"
 exit 0

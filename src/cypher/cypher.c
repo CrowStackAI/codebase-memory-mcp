@@ -435,6 +435,7 @@ typedef struct {
     int count;
     int pos;
     char error[CBM_SZ_512];
+    int expr_node_count; /* per-parse total expr-node budget (CYPHER_MAX_EXPR_NODES) */
 } parser_t;
 
 static const cbm_token_t *peek(parser_t *p) {
@@ -741,6 +742,44 @@ static int parse_rel(parser_t *p, cbm_rel_pattern_t *out) {
 
 /* ── Expression tree helpers ────────────────────────────────────── */
 
+/* Bound the TOTAL number of expression nodes created during one parse. The
+ * per-chain term cap (CYPHER_MAX_EXPR_TERMS) and the per-nesting depth cap
+ * (CYPHER_MAX_PARSE_DEPTH) each bound one axis, but they MULTIPLY: 256 nested
+ * parens each carrying full 256-term chains trips neither cap yet builds a tree
+ * tens of thousands of nodes deep, which then overflows the stack in every
+ * recursive tree-walker (eval_expr, expr_free's recursive fallback, …). Since a
+ * tree's height can never exceed its total node count, capping the number of
+ * nodes created — enforced at the node CONSTRUCTOR chokepoint so no construction
+ * path can bypass it — bounds the recursion depth of every walker. 2048 nodes
+ * ⇒ recursion ≤2048 deep ≈ ≤~0.5 MB even under ASan (safe on the 8 MB main stack
+ * AND the 8 MB worker-pool stacks, CBM_WORKER_STACK_SIZE), yet far above any real
+ * query's WHERE.
+ *
+ * The counter (parser_t.expr_node_count) is per-parser and INTENTIONALLY spans a
+ * whole parsed statement — WHERE, post-WITH WHERE, and every RETURN/WITH CASE
+ * when-expr share the one 2048 pool; it is never reset mid-parse. This is
+ * deliberately stricter than a per-top-level-expr budget (it can only reject a
+ * TALLER combined tree, never permit one), and each UNION segment parses with its
+ * own parser_t so segments don't share the budget. Do not "fix" it to reset per
+ * expression — that would weaken the height bound. */
+enum { CYPHER_MAX_EXPR_NODES = 2048 };
+
+/* Free the heap-owned fields of a condition. Single source of truth for the
+ * EXPR_CONDITION cleanup in expr_free AND the expr_leaf budget-reject path, so
+ * a rejected leaf frees exactly what a freed leaf frees — no leak, no double-free. */
+static void free_condition_fields(cbm_condition_t *c) {
+    safe_str_free(&c->variable);
+    safe_str_free(&c->property);
+    safe_str_free(&c->op);
+    safe_str_free(&c->value);
+    for (int i = 0; i < c->in_value_count; i++) {
+        safe_str_free(&c->in_values[i]);
+    }
+    free(c->in_values);
+    c->in_values = NULL;
+    c->in_value_count = 0;
+}
+
 static void expr_free(cbm_expr_t *e) {
     enum { EXPR_FREE_STACK = 128 };
     cbm_expr_t *stack[EXPR_FREE_STACK];
@@ -751,14 +790,7 @@ static void expr_free(cbm_expr_t *e) {
     while (top > 0) {
         cbm_expr_t *cur = stack[--top];
         if (cur->type == EXPR_CONDITION) {
-            safe_str_free(&cur->cond.variable);
-            safe_str_free(&cur->cond.property);
-            safe_str_free(&cur->cond.op);
-            safe_str_free(&cur->cond.value);
-            for (int i = 0; i < cur->cond.in_value_count; i++) {
-                safe_str_free(&cur->cond.in_values[i]);
-            }
-            free(cur->cond.in_values);
+            free_condition_fields(&cur->cond);
         }
         if (cur->right) {
             if (top < EXPR_FREE_STACK) {
@@ -778,14 +810,28 @@ static void expr_free(cbm_expr_t *e) {
     }
 }
 
-static cbm_expr_t *expr_leaf(cbm_condition_t c) {
+static cbm_expr_t *expr_leaf(parser_t *p, cbm_condition_t c) {
+    if (++p->expr_node_count > CYPHER_MAX_EXPR_NODES) {
+        free_condition_fields(&c); /* c owns heap strings we would have adopted */
+        snprintf(p->error, sizeof(p->error), "expression too large (max %d nodes)",
+                 CYPHER_MAX_EXPR_NODES);
+        return NULL;
+    }
     cbm_expr_t *e = calloc(CBM_ALLOC_ONE, sizeof(cbm_expr_t));
     e->type = EXPR_CONDITION;
     e->cond = c;
     return e;
 }
 
-static cbm_expr_t *expr_binary(cbm_expr_type_t type, cbm_expr_t *left, cbm_expr_t *right) {
+static cbm_expr_t *expr_binary(parser_t *p, cbm_expr_type_t type, cbm_expr_t *left,
+                               cbm_expr_t *right) {
+    if (++p->expr_node_count > CYPHER_MAX_EXPR_NODES) {
+        expr_free(left);
+        expr_free(right);
+        snprintf(p->error, sizeof(p->error), "expression too large (max %d nodes)",
+                 CYPHER_MAX_EXPR_NODES);
+        return NULL;
+    }
     cbm_expr_t *e = calloc(CBM_ALLOC_ONE, sizeof(cbm_expr_t));
     e->type = type;
     e->left = left;
@@ -793,7 +839,13 @@ static cbm_expr_t *expr_binary(cbm_expr_type_t type, cbm_expr_t *left, cbm_expr_
     return e;
 }
 
-static cbm_expr_t *expr_not(cbm_expr_t *child) {
+static cbm_expr_t *expr_not(parser_t *p, cbm_expr_t *child) {
+    if (++p->expr_node_count > CYPHER_MAX_EXPR_NODES) {
+        expr_free(child);
+        snprintf(p->error, sizeof(p->error), "expression too large (max %d nodes)",
+                 CYPHER_MAX_EXPR_NODES);
+        return NULL;
+    }
     cbm_expr_t *e = calloc(CBM_ALLOC_ONE, sizeof(cbm_expr_t));
     e->type = EXPR_NOT;
     e->left = child;
@@ -835,8 +887,25 @@ static const char *unsupported_clause_error(cbm_token_type_t type) {
 
 /* ── Recursive descent WHERE parser (Phase 2) ──────────────────── */
 
+/* Bound recursive-descent nesting so a hostile deeply-nested query cannot
+ * exhaust the stack (DoS). Covers both the WHERE expression chain
+ * (or→xor→and→not→atom, re-entered per parenthesised group / NOT) and the
+ * statement-level UNION chain (cbm_parse → parse_post_where → cbm_parse).
+ * 256 is far beyond any legitimate nesting yet well under the stack limit. */
+enum { CYPHER_MAX_PARSE_DEPTH = 256 };
+
+/* Bound the WIDTH of a flat boolean chain (a AND a AND … / XOR / OR). Each
+ * horizontal loop below builds a left-deep tree one node per term at CONSTANT
+ * vertical recursion depth, so CYPHER_MAX_PARSE_DEPTH never fires — yet every
+ * tree-walker (eval_expr, …) later recurses once per term. Capping the term
+ * count bounds that tree depth, keeping evaluation within the stack. 256 flat
+ * terms in a single WHERE is already absurd for real queries. */
+enum { CYPHER_MAX_EXPR_TERMS = 256 };
+
 /* Forward declarations for recursive descent */
-static cbm_expr_t *parse_or_expr(parser_t *p);
+static cbm_expr_t *parse_or_expr(parser_t *p, int depth);
+static int cbm_parse_depth(const cbm_token_t *tokens, int token_count, cbm_parse_result_t *out,
+                           int depth);
 
 /* Parse IN [val, val, ...] list. Returns expr_leaf or NULL on error. */
 static cbm_expr_t *parse_in_list(parser_t *p, cbm_condition_t *c) {
@@ -902,7 +971,7 @@ static cbm_expr_t *parse_in_list(parser_t *p, cbm_condition_t *c) {
     expect(p, TOK_RBRACKET);
     c->in_values = vals;
     c->in_value_count = vn;
-    return expr_leaf(*c);
+    return expr_leaf(p, *c);
 }
 
 /* Try to parse a comparison operator. Returns heap-allocated op string or NULL. */
@@ -1004,7 +1073,7 @@ static cbm_expr_t *parse_exists_predicate(parser_t *p, bool negated) {
     free_one_node_pattern(&anchor);
     free_one_rel_pattern(&rel);
     free_one_node_pattern(&far);
-    return expr_leaf(c);
+    return expr_leaf(p, c);
 }
 
 static cbm_expr_t *parse_condition_expr(parser_t *p) {
@@ -1035,7 +1104,7 @@ static cbm_expr_t *parse_condition_expr(parser_t *p) {
         c.variable = heap_strdup(var->text);
         c.op = heap_strdup("HAS_LABEL");
         c.value = heap_strdup(lbl->text);
-        return expr_leaf(c);
+        return expr_leaf(p, c);
     }
 
     if (match(p, TOK_DOT)) {
@@ -1061,7 +1130,7 @@ static cbm_expr_t *parse_condition_expr(parser_t *p) {
             expect(p, TOK_NULL_KW);
             c.op = heap_strdup("IS NULL");
         }
-        return expr_leaf(c);
+        return expr_leaf(p, c);
     }
 
     /* IN [...] */
@@ -1095,13 +1164,18 @@ static cbm_expr_t *parse_condition_expr(parser_t *p) {
         return NULL;
     }
 
-    return expr_leaf(c);
+    return expr_leaf(p, c);
 }
 
 /* Atom: ( expr ) | condition */
-static cbm_expr_t *parse_atom_expr(parser_t *p) { // NOLINT(misc-no-recursion)
+static cbm_expr_t *parse_atom_expr(parser_t *p, int depth) { // NOLINT(misc-no-recursion)
+    if (depth > CYPHER_MAX_PARSE_DEPTH) {
+        snprintf(p->error, sizeof(p->error), "expression nesting too deep (max %d)",
+                 CYPHER_MAX_PARSE_DEPTH);
+        return NULL;
+    }
     if (match(p, TOK_LPAREN)) {
-        cbm_expr_t *e = parse_or_expr(p);
+        cbm_expr_t *e = parse_or_expr(p, depth + 1);
         expect(p, TOK_RPAREN);
         return e;
     }
@@ -1109,64 +1183,104 @@ static cbm_expr_t *parse_atom_expr(parser_t *p) { // NOLINT(misc-no-recursion)
 }
 
 /* NOT: NOT atom | atom */
-static cbm_expr_t *parse_not_expr(parser_t *p) { // NOLINT(misc-no-recursion)
-    if (match(p, TOK_NOT)) {
-        cbm_expr_t *child = parse_not_expr(p);
-        return child ? expr_not(child) : NULL;
+static cbm_expr_t *parse_not_expr(parser_t *p, int depth) { // NOLINT(misc-no-recursion)
+    if (depth > CYPHER_MAX_PARSE_DEPTH) {
+        snprintf(p->error, sizeof(p->error), "expression nesting too deep (max %d)",
+                 CYPHER_MAX_PARSE_DEPTH);
+        return NULL;
     }
-    return parse_atom_expr(p);
+    if (match(p, TOK_NOT)) {
+        cbm_expr_t *child = parse_not_expr(p, depth + 1);
+        return child ? expr_not(p, child) : NULL;
+    }
+    return parse_atom_expr(p, depth);
 }
 
 /* AND: not (AND not)* */
-static cbm_expr_t *parse_and_expr(parser_t *p) { // NOLINT(misc-no-recursion)
-    cbm_expr_t *left = parse_not_expr(p);
+static cbm_expr_t *parse_and_expr(parser_t *p, int depth) { // NOLINT(misc-no-recursion)
+    cbm_expr_t *left = parse_not_expr(p, depth);
     if (!left) {
         return NULL;
     }
+    int terms = 1;
     while (check(p, TOK_AND)) {
+        if (++terms > CYPHER_MAX_EXPR_TERMS) {
+            expr_free(left);
+            snprintf(p->error, sizeof(p->error), "expression has too many terms (max %d)",
+                     CYPHER_MAX_EXPR_TERMS);
+            return NULL;
+        }
         advance(p);
-        cbm_expr_t *right = parse_not_expr(p);
+        cbm_expr_t *right = parse_not_expr(p, depth);
         if (!right) {
             expr_free(left);
             return NULL;
         }
-        left = expr_binary(EXPR_AND, left, right);
+        left = expr_binary(p, EXPR_AND, left, right);
+        if (!left) {
+            return NULL; /* budget exceeded: expr_binary already freed left+right */
+        }
     }
     return left;
 }
 
 /* XOR: and (XOR and)* */
-static cbm_expr_t *parse_xor_expr(parser_t *p) { // NOLINT(misc-no-recursion)
-    cbm_expr_t *left = parse_and_expr(p);
+static cbm_expr_t *parse_xor_expr(parser_t *p, int depth) { // NOLINT(misc-no-recursion)
+    cbm_expr_t *left = parse_and_expr(p, depth);
     if (!left) {
         return NULL;
     }
+    int terms = 1;
     while (check(p, TOK_XOR)) {
+        if (++terms > CYPHER_MAX_EXPR_TERMS) {
+            expr_free(left);
+            snprintf(p->error, sizeof(p->error), "expression has too many terms (max %d)",
+                     CYPHER_MAX_EXPR_TERMS);
+            return NULL;
+        }
         advance(p);
-        cbm_expr_t *right = parse_and_expr(p);
+        cbm_expr_t *right = parse_and_expr(p, depth);
         if (!right) {
             expr_free(left);
             return NULL;
         }
-        left = expr_binary(EXPR_XOR, left, right);
+        left = expr_binary(p, EXPR_XOR, left, right);
+        if (!left) {
+            return NULL; /* budget exceeded: expr_binary already freed left+right */
+        }
     }
     return left;
 }
 
 /* OR: xor (OR xor)* */
-static cbm_expr_t *parse_or_expr(parser_t *p) { // NOLINT(misc-no-recursion)
-    cbm_expr_t *left = parse_xor_expr(p);
+static cbm_expr_t *parse_or_expr(parser_t *p, int depth) { // NOLINT(misc-no-recursion)
+    if (depth > CYPHER_MAX_PARSE_DEPTH) {
+        snprintf(p->error, sizeof(p->error), "expression nesting too deep (max %d)",
+                 CYPHER_MAX_PARSE_DEPTH);
+        return NULL;
+    }
+    cbm_expr_t *left = parse_xor_expr(p, depth);
     if (!left) {
         return NULL;
     }
+    int terms = 1;
     while (check(p, TOK_OR)) {
+        if (++terms > CYPHER_MAX_EXPR_TERMS) {
+            expr_free(left);
+            snprintf(p->error, sizeof(p->error), "expression has too many terms (max %d)",
+                     CYPHER_MAX_EXPR_TERMS);
+            return NULL;
+        }
         advance(p);
-        cbm_expr_t *right = parse_xor_expr(p);
+        cbm_expr_t *right = parse_xor_expr(p, depth);
         if (!right) {
             expr_free(left);
             return NULL;
         }
-        left = expr_binary(EXPR_OR, left, right);
+        left = expr_binary(p, EXPR_OR, left, right);
+        if (!left) {
+            return NULL; /* budget exceeded: expr_binary already freed left+right */
+        }
     }
     return left;
 }
@@ -1179,7 +1293,7 @@ static int parse_where(parser_t *p, cbm_where_clause_t **out) {
     }
 
     cbm_where_clause_t *w = calloc(CBM_ALLOC_ONE, sizeof(cbm_where_clause_t));
-    w->root = parse_or_expr(p);
+    w->root = parse_or_expr(p, 0);
     if (!w->root && p->error[0]) {
         free(w);
         return CBM_NOT_FOUND;
@@ -1276,7 +1390,7 @@ static cbm_case_expr_t *parse_case_expr(parser_t *p) {
 
     while (check(p, TOK_WHEN)) {
         advance(p);
-        cbm_expr_t *when = parse_or_expr(p);
+        cbm_expr_t *when = parse_or_expr(p, 0);
         if (!expect(p, TOK_THEN)) {
             expr_free(when);
             break;
@@ -1736,15 +1850,33 @@ static void parse_unwind_clause(parser_t *p, cbm_query_t *q) {
         advance(p);
         char buf[CBM_SZ_2K] = "[";
         int blen = SKIP_ONE;
+        /* Clamp every write into buf. snprintf returns the would-have-written
+         * length, so `sizeof(buf) - blen` underflows (size_t) once blen reaches
+         * the buffer size — guard blen before each append and re-clamp after.
+         * Mirrors lex_string_literal's max_blen guard and format_collect_list's
+         * post-snprintf clamp. On overflow the list is safely truncated. */
+        const int max_blen = CBM_SZ_2K - SKIP_ONE;
         while (!check(p, TOK_RBRACKET) && !check(p, TOK_EOF)) {
-            if (blen > SKIP_ONE) {
+            if (blen > SKIP_ONE && blen < max_blen) {
                 buf[blen++] = ',';
             }
             if (check(p, TOK_STRING)) {
-                blen += snprintf(buf + blen, sizeof(buf) - blen, "\"%s\"", peek(p)->text);
+                if (blen < max_blen) {
+                    blen += snprintf(buf + blen, (size_t)(sizeof(buf) - (size_t)blen), "\"%s\"",
+                                     peek(p)->text);
+                    if (blen > max_blen) {
+                        blen = max_blen;
+                    }
+                }
                 advance(p);
             } else if (check(p, TOK_NUMBER)) {
-                blen += snprintf(buf + blen, sizeof(buf) - blen, "%s", peek(p)->text);
+                if (blen < max_blen) {
+                    blen += snprintf(buf + blen, (size_t)(sizeof(buf) - (size_t)blen), "%s",
+                                     peek(p)->text);
+                    if (blen > max_blen) {
+                        blen = max_blen;
+                    }
+                }
                 advance(p);
             } else {
                 advance(p);
@@ -1752,7 +1884,9 @@ static void parse_unwind_clause(parser_t *p, cbm_query_t *q) {
             match(p, TOK_COMMA);
         }
         expect(p, TOK_RBRACKET);
-        buf[blen++] = ']';
+        if (blen < max_blen) {
+            buf[blen++] = ']';
+        }
         buf[blen] = '\0';
         q->unwind_expr = heap_strdup(buf);
     } else if (check(p, TOK_IDENT)) {
@@ -1793,7 +1927,7 @@ static int parse_match_chain(parser_t *p, cbm_query_t *q, int *pat_cap) {
 
 /* Parse post-WHERE clauses: additional MATCH, WITH, RETURN, UNION */
 static int parse_post_where(parser_t *p, cbm_query_t *q, // NOLINT(misc-no-recursion)
-                            int *pat_cap) {
+                            int *pat_cap, int depth) {
     /* More MATCH / OPTIONAL MATCH after WHERE */
     if (parse_match_chain(p, q, pat_cap) < 0) {
         return CBM_NOT_FOUND;
@@ -1823,7 +1957,7 @@ static int parse_post_where(parser_t *p, cbm_query_t *q, // NOLINT(misc-no-recur
         advance(p);
         q->union_all = match(p, TOK_ALL);
         cbm_parse_result_t sub = {0};
-        if (cbm_parse(&p->tokens[p->pos], p->count - p->pos, &sub) < 0) {
+        if (cbm_parse_depth(&p->tokens[p->pos], p->count - p->pos, &sub, depth + 1) < 0) {
             if (sub.error) {
                 snprintf(p->error, sizeof(p->error), "%s", sub.error);
             }
@@ -1837,9 +1971,13 @@ static int parse_post_where(parser_t *p, cbm_query_t *q, // NOLINT(misc-no-recur
     return 0;
 }
 
-int cbm_parse(const cbm_token_t *tokens, int token_count, // NOLINT(misc-no-recursion)
-              cbm_parse_result_t *out) {
+static int cbm_parse_depth(const cbm_token_t *tokens, int token_count, // NOLINT(misc-no-recursion)
+                           cbm_parse_result_t *out, int depth) {
     memset(out, 0, sizeof(*out));
+    if (depth > CYPHER_MAX_PARSE_DEPTH) {
+        out->error = heap_strdup("query nesting too deep (UNION chain exceeds max depth)");
+        return CBM_NOT_FOUND;
+    }
     parser_t p = {.tokens = tokens, .count = token_count, .pos = 0};
 
     /* Check for unsupported leading keywords */
@@ -1890,7 +2028,7 @@ int cbm_parse(const cbm_token_t *tokens, int token_count, // NOLINT(misc-no-recu
         return CBM_NOT_FOUND;
     }
 
-    if (parse_post_where(&p, q, &pat_cap) < 0) {
+    if (parse_post_where(&p, q, &pat_cap, depth) < 0) {
         out->error = heap_strdup(p.error[0] ? p.error : "failed to parse query");
         cbm_query_free(q);
         return CBM_NOT_FOUND;
@@ -1898,6 +2036,10 @@ int cbm_parse(const cbm_token_t *tokens, int token_count, // NOLINT(misc-no-recu
 
     out->query = q;
     return 0;
+}
+
+int cbm_parse(const cbm_token_t *tokens, int token_count, cbm_parse_result_t *out) {
+    return cbm_parse_depth(tokens, token_count, out, 0);
 }
 
 void cbm_parse_free(cbm_parse_result_t *r) {

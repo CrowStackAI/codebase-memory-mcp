@@ -162,4 +162,13 @@ struct cbm_pipeline *cbm_mcp_server_active_pipeline(cbm_mcp_server_t *srv);
  * On Windows, strips leading / from /C:/path. */
 bool cbm_parse_file_uri(const char *uri, char *out_path, int out_size);
 
+/* ── Path containment ──────────────────────────────────────────── */
+
+/* True when abs_path, once canonicalized (realpath / _fullpath — resolves `..`
+ * and symlinks/junctions), stays within root_path. Both are canonicalized; a
+ * path that cannot be canonicalized yields false. Used to enforce the optional
+ * CBM_ALLOWED_ROOT workspace boundary on untrusted-caller entry points (MCP
+ * index_repository, and the :9749 HTTP browse/index handlers). */
+bool cbm_path_within_root(const char *root_path, const char *abs_path);
+
 #endif /* CBM_MCP_H */

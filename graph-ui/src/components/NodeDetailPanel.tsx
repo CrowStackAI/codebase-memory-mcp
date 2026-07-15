@@ -39,10 +39,18 @@ function encodePath(p: string): string {
   return p.split("/").map(encodeURIComponent).join("/");
 }
 
-/* GitHub (or GitLab) deep-link, or null when we lack remote/path/line info. */
+/* GitHub (or GitLab) deep-link, or null when we lack remote/path/line info.
+ * The scheme is https-forced by the backend, but we re-check it client-side
+ * (defense-in-depth): a `javascript:`/`data:` blob_base from a backend
+ * regression must never reach an href. */
 function githubUrl(node: GraphNode, repoInfo: RepoInfo | null): string | null {
   if (!repoInfo?.blob_base || !node.file_path) return null;
-  return `${repoInfo.blob_base}/${encodePath(node.file_path)}${lineSuffix(node)}`;
+  const ghUrl = `${repoInfo.blob_base}/${encodePath(node.file_path)}${lineSuffix(node)}`;
+  try {
+    return new URL(ghUrl).protocol === "https:" ? ghUrl : null;
+  } catch {
+    return null;
+  }
 }
 
 export function NodeDetailPanel({

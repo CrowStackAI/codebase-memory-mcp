@@ -358,6 +358,9 @@ static int json_str_array(const char *json, const char *key, char **out, int max
             }
             int len = (int)(end - start);
             out[count] = malloc((size_t)len + SKIP_ONE);
+            if (!out[count]) {
+                break; /* OOM: stop extracting, return what we have */
+            }
             memcpy(out[count], start, (size_t)len);
             out[count][len] = '\0';
             count++;
@@ -1385,8 +1388,23 @@ int cbm_pipeline_pass_semantic_edges(cbm_pipeline_ctx_t *ctx) {
 
     /* Phase 2: Tokenize all nodes (PARALLEL) */
     int worker_count = cbm_default_worker_count(false);
+    /* Guard the token-grid multiplication against size_t overflow before
+     * allocating: func_count is attacker-influenceable (node count), and a wrap
+     * would under-allocate then be written past. */
+    if ((size_t)func_count > SIZE_MAX / (sizeof(char *) * CBM_SEM_MAX_TOKENS)) {
+        free(funcs);
+        free(node_ptrs);
+        return 0;
+    }
     char **all_tokens = malloc((size_t)func_count * sizeof(char *) * CBM_SEM_MAX_TOKENS);
     int *token_counts = calloc((size_t)func_count, sizeof(int));
+    if (!all_tokens || !token_counts) {
+        free(all_tokens);
+        free(token_counts);
+        free(funcs);
+        free(node_ptrs);
+        return 0;
+    }
 
     CBM_PROF_START(t_phase2);
     CBMHashTable **token_pools = calloc((size_t)worker_count, sizeof(CBMHashTable *));

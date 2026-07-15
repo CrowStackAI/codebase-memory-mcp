@@ -503,7 +503,7 @@ static int ui_delete_make_sidecars(const ui_delete_fixture_t *fx, const char *pr
 
 static int ui_delete_request(th_server_t *ts, const char *target, char *resp, size_t respsz) {
     char req[512];
-    snprintf(req, sizeof(req), "DELETE %s HTTP/1.1\r\n\r\n", target);
+    snprintf(req, sizeof(req), "DELETE %s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", target);
     return th_http(cbm_http_server_port(ts->srv), req, resp, respsz);
 }
 
@@ -513,7 +513,7 @@ TEST(ui_server_unknown_path_404) {
     int port = cbm_http_server_port(ts.srv);
 
     char resp[4096];
-    int n = th_http(port, "GET /definitely/not/here HTTP/1.1\r\n\r\n", resp, sizeof(resp));
+    int n = th_http(port, "GET /definitely/not/here HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", resp, sizeof(resp));
     ASSERT_GT(n, 0);
     ASSERT_EQ(th_status(resp), 404);
     /* every response is explicit-length + close */
@@ -529,7 +529,8 @@ TEST(ui_server_root_serves_stub_404) {
     th_server_t ts;
     ASSERT_EQ(th_server_start(&ts), 0);
     char resp[4096];
-    int n = th_http(cbm_http_server_port(ts.srv), "GET / HTTP/1.1\r\n\r\n", resp, sizeof(resp));
+    int n = th_http(cbm_http_server_port(ts.srv), "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", resp,
+                    sizeof(resp));
     ASSERT_GT(n, 0);
     ASSERT_EQ(th_status(resp), 404);
     ASSERT_NOT_NULL(strstr(resp, "no frontend embedded"));
@@ -543,6 +544,7 @@ TEST(ui_server_cors_localhost_reflected) {
     char resp[4096];
     int n = th_http(cbm_http_server_port(ts.srv),
                     "OPTIONS /rpc HTTP/1.1\r\n"
+                    "Host: 127.0.0.1\r\n"
                     "Origin: http://localhost:5173\r\n\r\n",
                     resp, sizeof(resp));
     ASSERT_GT(n, 0);
@@ -558,6 +560,7 @@ TEST(ui_server_cors_evil_origin_not_reflected) {
     char resp[4096];
     int n = th_http(cbm_http_server_port(ts.srv),
                     "OPTIONS /rpc HTTP/1.1\r\n"
+                    "Host: 127.0.0.1\r\n"
                     "Origin: http://evil.example.com\r\n\r\n",
                     resp, sizeof(resp));
     ASSERT_GT(n, 0);
@@ -577,6 +580,7 @@ TEST(ui_server_rpc_initialize) {
     char req[1024];
     snprintf(req, sizeof(req),
              "POST /rpc HTTP/1.1\r\n"
+             "Host: 127.0.0.1\r\n"
              "Content-Type: application/json\r\n"
              "Content-Length: %d\r\n\r\n%s",
              (int)strlen(body), body);
@@ -607,8 +611,10 @@ TEST(ui_server_encoded_slash_not_routed) {
     th_server_t ts;
     ASSERT_EQ(th_server_start(&ts), 0);
     char resp[4096];
-    int n = th_http(cbm_http_server_port(ts.srv), "GET /api%2Fbrowse?path=/tmp HTTP/1.1\r\n\r\n",
-                    resp, sizeof(resp));
+    int n =
+        th_http(cbm_http_server_port(ts.srv),
+                "GET /api%2Fbrowse?path=/tmp HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", resp,
+                sizeof(resp));
     ASSERT_GT(n, 0);
     /* must fall through to 404 — NOT the browse handler */
     ASSERT_EQ(th_status(resp), 404);
@@ -792,6 +798,7 @@ TEST(ui_server_ui_config_detects_zh_accept_language) {
     char resp[4096];
     int n = th_http(cbm_http_server_port(ts.srv),
                     "GET /api/ui-config HTTP/1.1\r\n"
+                    "Host: 127.0.0.1\r\n"
                     "Accept-Language: zh-CN,zh;q=0.9,en;q=0.8\r\n"
                     "\r\n",
                     resp, sizeof(resp));
@@ -825,6 +832,7 @@ TEST(ui_server_ui_config_prefers_config_lang) {
     char resp[4096];
     int n = th_http(cbm_http_server_port(ts.srv),
                     "GET /api/ui-config HTTP/1.1\r\n"
+                    "Host: 127.0.0.1\r\n"
                     "Accept-Language: en-US,en;q=0.9\r\n"
                     "\r\n",
                     resp, sizeof(resp));
@@ -860,7 +868,7 @@ TEST(ui_server_slow_request_hits_deadline) {
 
     /* …and the server must still answer the next request */
     char resp2[4096];
-    int n2 = th_http(port, "GET /definitely/not/here HTTP/1.1\r\n\r\n", resp2, sizeof(resp2));
+    int n2 = th_http(port, "GET /definitely/not/here HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", resp2, sizeof(resp2));
     ASSERT_GT(n2, 0);
     ASSERT_EQ(th_status(resp2), 404);
 
@@ -879,7 +887,8 @@ TEST(ui_server_access_log_redacts_query) {
     ASSERT_EQ(th_server_start(&ts), 0);
     char resp[4096];
     int n = th_http(cbm_http_server_port(ts.srv),
-                    "GET /definitely/not/here?token=secret HTTP/1.1\r\n\r\n", resp, sizeof(resp));
+                    "GET /definitely/not/here?token=secret HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                    resp, sizeof(resp));
     ASSERT_GT(n, 0);
     ASSERT_EQ(th_status(resp), 404);
     th_server_stop(&ts);
@@ -1006,6 +1015,7 @@ TEST(ui_server_list_projects_responds_under_watchdog) {
     char req[512];
     snprintf(req, sizeof(req),
              "POST /rpc HTTP/1.1\r\n"
+             "Host: 127.0.0.1\r\n"
              "Content-Type: application/json\r\n"
              "Content-Length: %d\r\n\r\n%s",
              (int)strlen(body), body);
@@ -1168,6 +1178,193 @@ TEST(ui_server_browse_wide_dir_no_overflow) {
 #endif
 }
 
+/* ── H2: fail-closed DNS-rebinding host guard ─────────────────── */
+
+/* The rebinding guard used to short-circuit on `req->host[0] != '\0'`, treating
+ * an empty Host as allowed. But copy_header_value() coerces an OVERSIZE Host
+ * (>= sizeof req->host == 256) to empty, and an ABSENT Host is empty too — so
+ * either one bypassed the loopback check and reached a state-changing endpoint
+ * (the DNS-rebinding vector). The fix drops that operand: host_is_loopback("")
+ * is false, so empty/oversize now fail closed with 403. We drive POST /rpc, a
+ * state-changing endpoint the guard fronts, and keep a loopback control that
+ * still reaches the handler (mirrors ui_server_rejects_non_loopback_host). */
+TEST(ui_server_host_guard_fails_closed_on_absent_and_oversize) {
+    th_server_t ts;
+    ASSERT_EQ(th_server_start(&ts), 0);
+    int port = cbm_http_server_port(ts.srv);
+    char resp[8192];
+    char req[2048];
+
+    const char *body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\","
+                       "\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},"
+                       "\"clientInfo\":{\"name\":\"t\",\"version\":\"0\"}}}";
+
+    /* (1) Absent Host header on a state-changing endpoint → 403 forbidden host. */
+    snprintf(req, sizeof(req),
+             "POST /rpc HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+             (int)strlen(body), body);
+    int n = th_http(port, req, resp, sizeof(resp));
+    ASSERT_GT(n, 0);
+    ASSERT_EQ(th_status(resp), 403);
+    ASSERT_NOT_NULL(strstr(resp, "forbidden host"));
+
+    /* (2) Oversize Host (>= 256 bytes) → copy_header_value() coerces it to empty
+     * → fails the loopback check → 403. 299 'a's is safely past the 256 buffer. */
+    char big_host[300];
+    memset(big_host, 'a', sizeof(big_host) - 1);
+    big_host[sizeof(big_host) - 1] = '\0';
+    snprintf(req, sizeof(req),
+             "POST /rpc HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\n"
+             "Content-Length: %d\r\n\r\n%s",
+             big_host, (int)strlen(body), body);
+    n = th_http(port, req, resp, sizeof(resp));
+    ASSERT_GT(n, 0);
+    ASSERT_EQ(th_status(resp), 403);
+    ASSERT_NOT_NULL(strstr(resp, "forbidden host"));
+
+    /* (3) Control: a loopback Host is confirmed → reaches the RPC handler (200),
+     * NOT 403. Proves the guard rejects the unconfirmable cases, not everything. */
+    snprintf(req, sizeof(req),
+             "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+             "Content-Length: %d\r\n\r\n%s",
+             (int)strlen(body), body);
+    n = th_http(port, req, resp, sizeof(resp));
+    ASSERT_GT(n, 0);
+    ASSERT_NEQ(th_status(resp), 403);
+    ASSERT_EQ(th_status(resp), 200);
+
+    th_server_stop(&ts);
+    PASS();
+}
+
+/* ── M3/M4/M5: :9749 HTTP API honors CBM_ALLOWED_ROOT ─────────── */
+
+/* GET /api/browse must refuse a path outside CBM_ALLOWED_ROOT, the same
+ * confinement the MCP index_repository tool enforces. All requests carry a
+ * loopback Host so the H2 guard passes and we exercise the browse root gate. */
+TEST(ui_server_browse_honors_allowed_root) {
+    char *root = th_mktempdir("cbm_allowed_browse");
+    if (!root)
+        FAIL("th_mktempdir returned NULL");
+    cbm_setenv("CBM_ALLOWED_ROOT", root, 1);
+
+    th_server_t ts;
+    if (th_server_start(&ts) != 0) {
+        cbm_unsetenv("CBM_ALLOWED_ROOT");
+        th_cleanup(root);
+        FAIL("th_server_start failed");
+    }
+    int port = cbm_http_server_port(ts.srv);
+    char resp[65536];
+    char req[1200];
+
+    /* Outside the allowed root → 403. /etc is a real directory, so it clears the
+     * cbm_is_dir() check and reaches the root gate (not the not-a-directory 400). */
+    snprintf(req, sizeof(req), "GET /api/browse?path=/etc HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    int n = th_http(port, req, resp, sizeof(resp));
+    ASSERT_GT(n, 0);
+    ASSERT_EQ(th_status(resp), 403);
+    ASSERT_NOT_NULL(strstr(resp, "path outside allowed root"));
+
+    /* Inside the allowed root (the root itself) → NOT 403 (lists directories). */
+    snprintf(req, sizeof(req), "GET /api/browse?path=%s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", root);
+    n = th_http(port, req, resp, sizeof(resp));
+    ASSERT_GT(n, 0);
+    ASSERT_NEQ(th_status(resp), 403);
+    ASSERT_EQ(th_status(resp), 200);
+
+    th_server_stop(&ts);
+    cbm_unsetenv("CBM_ALLOWED_ROOT");
+    th_cleanup(root);
+    PASS();
+}
+
+/* POST /api/index must likewise refuse a root_path outside CBM_ALLOWED_ROOT
+ * rather than spawning an index thread on an arbitrary host directory. */
+TEST(ui_server_index_honors_allowed_root) {
+    char *root = th_mktempdir("cbm_allowed_index");
+    if (!root)
+        FAIL("th_mktempdir returned NULL");
+    cbm_setenv("CBM_ALLOWED_ROOT", root, 1);
+
+    th_server_t ts;
+    if (th_server_start(&ts) != 0) {
+        cbm_unsetenv("CBM_ALLOWED_ROOT");
+        th_cleanup(root);
+        FAIL("th_server_start failed");
+    }
+    int port = cbm_http_server_port(ts.srv);
+    char resp[8192];
+    char req[512];
+
+    /* root_path=/etc is a real directory outside the allowed root → 403. */
+    const char *body = "{\"root_path\":\"/etc\"}";
+    snprintf(req, sizeof(req),
+             "POST /api/index HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+             "Content-Length: %d\r\n\r\n%s",
+             (int)strlen(body), body);
+    int n = th_http(port, req, resp, sizeof(resp));
+    ASSERT_GT(n, 0);
+    ASSERT_EQ(th_status(resp), 403);
+    ASSERT_NOT_NULL(strstr(resp, "root_path outside allowed root"));
+
+    th_server_stop(&ts);
+    cbm_unsetenv("CBM_ALLOWED_ROOT");
+    th_cleanup(root);
+    PASS();
+}
+
+/* ── JSON-injection guard: handle_browse escapes the echoed path ── */
+
+/* handle_browse echoes the requested ?path= value back into the response's
+ * "path" JSON field. A directory whose name contains a double-quote must be
+ * JSON-escaped there — exactly like the sibling dir-name/parent fields — or the
+ * raw quote terminates the string early and injects into the JSON (the same
+ * class the dir-name escaping already defends). Create a real directory named
+ * a"b, browse it (with the quote percent-encoded as %22 in the query), and
+ * assert the quote comes back escaped as a\"b, never as a raw a"b. */
+TEST(ui_server_browse_escapes_path_field) {
+#ifdef _WIN32
+    SKIP_PLATFORM("double-quote is not a legal path character on Windows");
+#else
+    char *base = th_mktempdir("cbm_browse_esc");
+    if (!base)
+        FAIL("th_mktempdir returned NULL");
+    char sub[1024];
+    snprintf(sub, sizeof(sub), "%s/a\"b", base);
+    if (th_mkdir_p(sub) != 0) {
+        th_cleanup(base);
+        FAIL("mkdir with quote in name failed");
+    }
+
+    th_server_t ts;
+    if (th_server_start(&ts) != 0) {
+        th_cleanup(base);
+        FAIL("th_server_start failed");
+    }
+
+    /* %22 decodes to '"' in the query value; the server rebuilds the real path. */
+    char req[1400];
+    snprintf(req, sizeof(req),
+             "GET /api/browse?path=%s/a%%22b HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", base);
+    char resp[65536];
+    int n = th_http(cbm_http_server_port(ts.srv), req, resp, sizeof(resp));
+    th_server_stop(&ts);
+    th_cleanup(base);
+
+    ASSERT_GT(n, 0);
+    ASSERT_EQ(th_status(resp), 200);
+    const char *json = strstr(resp, "\r\n\r\n");
+    ASSERT_NOT_NULL(json);
+    json += 4;
+    /* The quote in the echoed path must arrive escaped as the 4 bytes a \ " b.
+     * Unpatched code emits a raw a"b, so this escaped sequence is absent → the
+     * test fails, which is the red-by-revert signal. */
+    ASSERT_NOT_NULL(strstr(json, "a\\\"b"));
+    PASS();
+#endif
+}
+
 /* ── Suite ────────────────────────────────────────────────────── */
 
 SUITE(httpd) {
@@ -1198,6 +1395,9 @@ SUITE(httpd) {
 
     /* Full UI server */
     RUN_TEST(ui_server_rejects_non_loopback_host);
+    RUN_TEST(ui_server_host_guard_fails_closed_on_absent_and_oversize);
+    RUN_TEST(ui_server_browse_honors_allowed_root);
+    RUN_TEST(ui_server_index_honors_allowed_root);
     RUN_TEST(ui_server_unknown_path_404);
     RUN_TEST(ui_server_root_serves_stub_404);
     RUN_TEST(ui_server_cors_localhost_reflected);
@@ -1207,6 +1407,7 @@ SUITE(httpd) {
     RUN_TEST(ui_server_encoded_slash_not_routed);
     RUN_TEST(ui_server_nul_in_target_rejected);
     RUN_TEST(ui_server_browse_traversal_probe);
+    RUN_TEST(ui_server_browse_escapes_path_field);
     RUN_TEST(ui_server_delete_project_unwatches_after_delete);
     RUN_TEST(ui_server_delete_project_unwatches_missing_db);
     RUN_TEST(ui_server_delete_project_no_watcher_still_deletes);

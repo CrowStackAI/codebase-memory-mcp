@@ -87,6 +87,24 @@ static inline const char *tf_reset(void) {
         return -1;                                                         \
     } while (0)
 
+/* A test that is correct but too EXPENSIVE for the routine suite — e.g. a
+ * deep-nesting DoS-guard that must feed a parser a huge hostile input, which is
+ * pathologically slow under ASan (the tree-sitter PARSE of the input, upstream
+ * of the guard being tested, dominates). Gated behind the CBM_RUN_SLOW_TESTS
+ * env var: routine runs skip it and stay fast; `CBM_RUN_SLOW_TESTS=1 ./test-runner`
+ * exercises it. Like SKIP_PLATFORM this is a SANCTIONED skip category the
+ * no-skips linter (scripts/check-no-test-skips.sh) allows — it is NOT the
+ * forbidden plain SKIP() that hides a setup/environment/resource failure.
+ * USE NARROWLY: the reason string MUST name a concrete performance cause (as the
+ * current uses do); NEVER use SKIP_SLOW to bury a flaky or functionally-failing
+ * test — that is exactly the masked failure this policy exists to prevent. */
+#define SKIP_SLOW(reason)                                              \
+    do {                                                               \
+        printf("%sSKIP%s (slow: %s)\n", tf_dim(), tf_reset(), reason); \
+        tf_skip_count++;                                               \
+        return -1;                                                     \
+    } while (0)
+
 /* ── Assertions ────────────────────────────────────────────────── */
 
 #define ASSERT(cond)                                                                           \

@@ -128,6 +128,43 @@ static bool artifact_path(char *buf, size_t bufsz, const char *repo_path, const 
     return n >= 0 && (size_t)n < bufsz;
 }
 
+/* Resolve the directory that holds a project's exported artifact files.
+ *
+ * Default (CBM_ARTIFACT_OUT_OF_REPO unset): "<repo_path>/.codebase-memory" — the
+ * documented, byte-for-byte-unchanged in-repo location that the team-sharing
+ * design commits alongside the code.
+ *
+ * Opt-in (CBM_ARTIFACT_OUT_OF_REPO set): "<cache_dir>/<project>/.codebase-memory"
+ * under the out-of-repo cache, keyed by project name, so indexing never writes
+ * into the working tree of the repo being indexed. Falls back to the default
+ * when no project name is available. Returns false on truncation.
+ *
+ * EXPORT-ONLY: the opt-in redirects only where artifacts are *written*. The
+ * readers (cbm_artifact_import / _exists / _commit and the metadata readers)
+ * intentionally stay in-repo, so enabling this mode disables in-repo artifact
+ * bootstrap/reuse and the pipeline safely falls back to a fresh re-index. That
+ * asymmetry is intentional (out-of-repo mode is a write redirect, not a full
+ * relocation of the artifact store), not an oversight. */
+static bool artifact_dir_resolve(char *buf, size_t bufsz, const char *repo_path,
+                                 const char *project_name) {
+    const char *out_of_repo = getenv("CBM_ARTIFACT_OUT_OF_REPO");
+    int n;
+    if (out_of_repo && out_of_repo[0] && project_name && project_name[0]) {
+        const char *cache = cbm_resolve_cache_dir();
+        n = snprintf(buf, bufsz, "%s/%s/%s", cache && cache[0] ? cache : ".", project_name,
+                     CBM_ARTIFACT_DIR);
+    } else {
+        n = snprintf(buf, bufsz, "%s/%s", repo_path, CBM_ARTIFACT_DIR);
+    }
+    return n >= 0 && (size_t)n < bufsz;
+}
+
+/* Build "<art_dir>/<name>" from an already-resolved artifact directory. */
+static bool artifact_join(char *buf, size_t bufsz, const char *art_dir, const char *name) {
+    int n = snprintf(buf, bufsz, "%s/%s", art_dir, name);
+    return n >= 0 && (size_t)n < bufsz;
+}
+
 /* Read entire file into malloc'd buffer. Sets *out_len. Returns NULL on error. */
 static char *read_file_alloc(const char *path, size_t *out_len) {
     FILE *fp = cbm_fopen(path, "rb");
@@ -328,8 +365,9 @@ static size_t read_metadata_original_size(const char *repo_path) {
 }
 
 /* Write artifact.json metadata. */
-static int write_metadata(const char *repo_path, const char *project_name, int nodes, int edges,
-                          size_t original_size, size_t compressed_size, int compression_level) {
+static int write_metadata(const char *repo_path, const char *art_dir, const char *project_name,
+                          int nodes, int edges, size_t original_size, size_t compressed_size,
+                          int compression_level) {
     char commit[CBM_SZ_64] = "";
     git_head_hash(repo_path, commit, sizeof(commit));
 
@@ -358,9 +396,9 @@ static int write_metadata(const char *repo_path, const char *project_name, int n
     }
 
     char meta_path[CBM_SZ_4K];
-    if (!artifact_path(meta_path, sizeof(meta_path), repo_path, CBM_ARTIFACT_META)) {
+    if (!artifact_join(meta_path, sizeof(meta_path), art_dir, CBM_ARTIFACT_META)) {
         free(json);
-        return artifact_export_fail("write_metadata", repo_path, "path_too_long", 0);
+        return artifact_export_fail("write_metadata", art_dir, "path_too_long", 0);
     }
     artifact_file_error_t ioerr;
     int rc = write_file_atomic(meta_path, json, json_len, &ioerr);
@@ -373,9 +411,20 @@ static int write_metadata(const char *repo_path, const char *project_name, int n
 
 /* ── .gitattributes setup ────────────────────────────────────────── */
 
-static void ensure_gitattributes(const char *repo_path) {
+static void ensure_gitattributes(const char *art_dir, const char *repo_path) {
+    /* The .gitattributes + merge-driver machinery only makes sense for the
+     * in-repo, git-tracked artifact. When CBM_ARTIFACT_OUT_OF_REPO redirects
+     * the artifact outside the indexed repo, skip it entirely — we must not
+     * write into or reconfigure the indexed repo in that mode. Default mode
+     * (env unset) is byte-for-byte unchanged. Use the same set-but-non-empty
+     * predicate as artifact_dir_resolve so CBM_ARTIFACT_OUT_OF_REPO="" is
+     * consistently treated as OFF. */
+    const char *out_of_repo = getenv("CBM_ARTIFACT_OUT_OF_REPO");
+    if (out_of_repo && out_of_repo[0]) {
+        return;
+    }
     char ga_path[CBM_SZ_4K];
-    artifact_path(ga_path, sizeof(ga_path), repo_path, ".gitattributes");
+    artifact_join(ga_path, sizeof(ga_path), art_dir, ".gitattributes");
 
     /* Atomic create-only-if-absent: O_EXCL closes the TOCTOU window
      * between checking existence and writing. If the file exists, open
@@ -494,10 +543,13 @@ int cbm_artifact_export(const char *db_path, const char *repo_path, const char *
         return artifact_export_fail("validate_args", NULL, "missing_argument", 0);
     }
 
-    /* Ensure .codebase-memory/ directory exists */
+    /* Ensure the artifact directory exists. Default is "<repo>/.codebase-memory"
+     * (in-repo, team-shareable); with CBM_ARTIFACT_OUT_OF_REPO set it resolves
+     * under the out-of-repo cache dir keyed by project name so indexing never
+     * writes into the indexed working tree. All artifact writers below hang off
+     * this one resolved directory so they always land together. */
     char art_dir[CBM_SZ_4K];
-    int dir_len = snprintf(art_dir, sizeof(art_dir), "%s/%s", repo_path, CBM_ARTIFACT_DIR);
-    if (dir_len < 0 || (size_t)dir_len >= sizeof(art_dir)) {
+    if (!artifact_dir_resolve(art_dir, sizeof(art_dir), repo_path, project_name)) {
         return artifact_export_fail("prepare_artifact_dir", repo_path, "path_too_long", 0);
     }
     errno = 0;
@@ -546,9 +598,9 @@ int cbm_artifact_export(const char *db_path, const char *repo_path, const char *
 
     /* Write compressed artifact */
     char zst_path[CBM_SZ_4K];
-    if (!artifact_path(zst_path, sizeof(zst_path), repo_path, CBM_ARTIFACT_FILENAME)) {
+    if (!artifact_join(zst_path, sizeof(zst_path), art_dir, CBM_ARTIFACT_FILENAME)) {
         free(compressed);
-        return artifact_export_fail("write_artifact", repo_path, "path_too_long", 0);
+        return artifact_export_fail("write_artifact", art_dir, "path_too_long", 0);
     }
     artifact_file_error_t ioerr;
     int wrc = write_file_atomic(zst_path, compressed, (size_t)clen, &ioerr);
@@ -569,14 +621,14 @@ int cbm_artifact_export(const char *db_path, const char *repo_path, const char *
     }
 
     /* Write metadata */
-    if (write_metadata(repo_path, project_name, nodes, edges, db_size, (size_t)clen,
+    if (write_metadata(repo_path, art_dir, project_name, nodes, edges, db_size, (size_t)clen,
                        compression_level) != 0) {
         cbm_unlink(zst_path);
         return CBM_NOT_FOUND;
     }
 
     /* Ensure .gitattributes for merge conflict prevention */
-    ensure_gitattributes(repo_path);
+    ensure_gitattributes(art_dir, repo_path);
 
     double ratio = db_size > 0 ? (double)db_size / (double)clen : 0.0;
     cbm_log_info("artifact.export", "quality", quality == CBM_ARTIFACT_BEST ? "best" : "fast",

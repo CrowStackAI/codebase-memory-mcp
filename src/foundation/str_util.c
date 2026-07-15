@@ -341,3 +341,30 @@ int cbm_json_escape(char *buf, int bufsize, const char *src) {
     buf[pos] = '\0';
     return pos;
 }
+
+void cbm_strip_url_userinfo(char *buf) {
+    if (!buf) {
+        return;
+    }
+    char *sep = strstr(buf, "://");
+    if (!sep) {
+        return; /* scp-style / opaque — no scheme userinfo to strip */
+    }
+    char *authority = sep + 3;
+    /* Authority ends at the first '/' after it, or at end of string. */
+    char *slash = strchr(authority, '/');
+    char *authority_end = slash ? slash : authority + strlen(authority);
+    /* Split userinfo at the LAST '@' before the path (WHATWG/curl): a password
+     * containing '@' must not leave a partial credential behind. */
+    char *at = NULL;
+    for (char *c = authority; c < authority_end; c++) {
+        if (*c == '@') {
+            at = c;
+        }
+    }
+    if (!at) {
+        return; /* no userinfo in the authority (empty authority also lands here) */
+    }
+    char *rest = at + 1; /* host[:port] onward, incl. path and NUL */
+    memmove(authority, rest, strlen(rest) + 1);
+}

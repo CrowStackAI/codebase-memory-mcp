@@ -13,6 +13,7 @@
 #ifndef _WIN32
 #include <sys/wait.h> /* fork/waitpid crash-isolation for the projection-width guard */
 #include <unistd.h>
+#include <pthread.h> /* small-stack eval thread for the nested-flat red-case (f8b) */
 #endif
 
 /* ══════════════════════════════════════════════════════════════════
@@ -2630,6 +2631,329 @@ TEST(cypher_wide_return_projection_bounded) {
         FAIL(msg);
     }
     ASSERT_TRUE(WIFEXITED(status));
+    /* ASan _exit(1)s on error WITHOUT raising a signal, so WIFSIGNALED misses it;
+     * a bounded (fixed) child always _exit(0)s, so a nonzero exit means the guard failed. */
+    ASSERT_EQ(WEXITSTATUS(status), 0);
+    PASS();
+#endif
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ *  SECURITY: memory-safety regression guards (I2 — C1 / H1)
+ *  Each drives a hostile query in a forked child so a crash (ASan abort /
+ *  SIGSEGV) fails the test instead of taking down the runner.
+ * ══════════════════════════════════════════════════════════════════ */
+
+/* C1: parse_unwind_clause builds a fixed 2KB buffer. A UNWIND list literal
+ * whose strings exceed 2048 bytes previously overflowed buf on the stack
+ * (unclamped snprintf + literal buf[blen++] writes). The clamp must truncate
+ * safely with no out-of-bounds write. */
+TEST(cypher_parse_unwind_overflow_bounded) {
+#ifdef _WIN32
+    SKIP_PLATFORM("fork crash-isolation is POSIX-only; the parse-time clamp is platform-agnostic");
+#else
+    const int slen = 2100;
+    size_t cap = (size_t)slen * 2 + 256;
+    char *query = malloc(cap);
+    ASSERT_NOT_NULL(query);
+    size_t off = 0;
+    off += (size_t)snprintf(query + off, cap - off, "UNWIND [\"");
+    for (int i = 0; i < slen; i++) query[off++] = 'a';
+    off += (size_t)snprintf(query + off, cap - off, "\", \"");
+    for (int i = 0; i < slen; i++) query[off++] = 'b';
+    off += (size_t)snprintf(query + off, cap - off, "\"] AS x MATCH (f) RETURN f.name");
+    query[off] = '\0';
+
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid == 0) {
+        cbm_query_t *q = NULL;
+        char *err = NULL;
+        (void)cbm_cypher_parse(query, &q, &err);
+        cbm_query_free(q);
+        free(err);
+        _exit(0); /* reached only when no overflow occurred */
+    }
+    free(query);
+    ASSERT_TRUE(pid > 0);
+    int status = 0;
+    (void)waitpid(pid, &status, 0);
+    if (WIFSIGNALED(status)) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "UNWIND overflow killed by signal %d — stack buffer overflow",
+                 WTERMSIG(status));
+        FAIL(msg);
+    }
+    ASSERT_TRUE(WIFEXITED(status));
+    /* ASan _exit(1)s on error WITHOUT raising a signal, so WIFSIGNALED misses it;
+     * a bounded (fixed) child always _exit(0)s, so a nonzero exit means the guard failed. */
+    ASSERT_EQ(WEXITSTATUS(status), 0);
+    PASS();
+#endif
+}
+
+/* H1: deeply-nested WHERE parentheses drove the or→xor→and→not→atom recursion
+ * until the stack overflowed. The depth cap must yield a clean parse error. */
+TEST(cypher_parse_deep_where_bounded) {
+#ifdef _WIN32
+    SKIP_PLATFORM("fork crash-isolation is POSIX-only; the depth cap is platform-agnostic");
+#else
+    const int depth = 60000;
+    size_t cap = (size_t)depth * 2 + 128;
+    char *query = malloc(cap);
+    ASSERT_NOT_NULL(query);
+    size_t off = 0;
+    off += (size_t)snprintf(query + off, cap - off, "MATCH (f:Function) WHERE ");
+    for (int i = 0; i < depth; i++) query[off++] = '(';
+    off += (size_t)snprintf(query + off, cap - off, "f.name = \"x\"");
+    for (int i = 0; i < depth; i++) query[off++] = ')';
+    off += (size_t)snprintf(query + off, cap - off, " RETURN f.name");
+    query[off] = '\0';
+
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid == 0) {
+        cbm_query_t *q = NULL;
+        char *err = NULL;
+        (void)cbm_cypher_parse(query, &q, &err);
+        cbm_query_free(q);
+        free(err);
+        _exit(0);
+    }
+    free(query);
+    ASSERT_TRUE(pid > 0);
+    int status = 0;
+    (void)waitpid(pid, &status, 0);
+    if (WIFSIGNALED(status)) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "deep WHERE killed by signal %d — parser stack overflow",
+                 WTERMSIG(status));
+        FAIL(msg);
+    }
+    ASSERT_TRUE(WIFEXITED(status));
+    /* ASan _exit(1)s on error WITHOUT raising a signal, so WIFSIGNALED misses it;
+     * a bounded (fixed) child always _exit(0)s, so a nonzero exit means the guard failed. */
+    ASSERT_EQ(WEXITSTATUS(status), 0);
+    PASS();
+#endif
+}
+
+/* H1 (UNION path): a long UNION chain recursed cbm_parse → parse_post_where →
+ * cbm_parse unboundedly. The same depth cap must bound it to a clean error. */
+TEST(cypher_parse_deep_union_bounded) {
+#ifdef _WIN32
+    SKIP_PLATFORM("fork crash-isolation is POSIX-only; the depth cap is platform-agnostic");
+#else
+    const int n = 60000;
+    const char *seg = " UNION MATCH (f:Function) RETURN f.name";
+    size_t cap = (size_t)n * (strlen(seg) + 1) + 128;
+    char *query = malloc(cap);
+    ASSERT_NOT_NULL(query);
+    size_t off = 0;
+    off += (size_t)snprintf(query + off, cap - off, "MATCH (f:Function) RETURN f.name");
+    for (int i = 0; i < n; i++) off += (size_t)snprintf(query + off, cap - off, "%s", seg);
+    query[off] = '\0';
+
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid == 0) {
+        cbm_query_t *q = NULL;
+        char *err = NULL;
+        (void)cbm_cypher_parse(query, &q, &err);
+        cbm_query_free(q);
+        free(err);
+        _exit(0);
+    }
+    free(query);
+    ASSERT_TRUE(pid > 0);
+    int status = 0;
+    (void)waitpid(pid, &status, 0);
+    if (WIFSIGNALED(status)) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "deep UNION killed by signal %d — parser stack overflow",
+                 WTERMSIG(status));
+        FAIL(msg);
+    }
+    ASSERT_TRUE(WIFEXITED(status));
+    /* ASan _exit(1)s on error WITHOUT raising a signal, so WIFSIGNALED misses it;
+     * a bounded (fixed) child always _exit(0)s, so a nonzero exit means the guard failed. */
+    ASSERT_EQ(WEXITSTATUS(status), 0);
+    PASS();
+#endif
+}
+
+/* H1 (flat-chain EVAL path): a flat boolean chain `a AND a AND … (N terms)`
+ * parses at CONSTANT vertical depth (the nesting cap never fires) but builds a
+ * left-deep tree of depth N. eval_expr then recurses N frames deep at
+ * EVALUATION time → stack overflow. The parse-time term cap must reject the
+ * over-long chain so eval never walks an unbounded spine. This drives the FULL
+ * execute path (cbm_cypher_execute, not cbm_cypher_parse) so the WHERE is
+ * actually evaluated against the store's :Function nodes. */
+TEST(cypher_eval_flat_chain_bounded) {
+#ifdef _WIN32
+    SKIP_PLATFORM("fork crash-isolation is POSIX-only; the term cap is platform-agnostic");
+#else
+    const int n = 250000;
+    const char *seg = " AND f.name = \"x\"";
+    size_t cap = (size_t)n * (strlen(seg) + 1) + 128;
+    char *query = malloc(cap);
+    ASSERT_NOT_NULL(query);
+    size_t off = 0;
+    off += (size_t)snprintf(query + off, cap - off, "MATCH (f:Function) WHERE f.name = \"x\"");
+    for (int i = 0; i < n; i++) off += (size_t)snprintf(query + off, cap - off, "%s", seg);
+    off += (size_t)snprintf(query + off, cap - off, " RETURN f.name");
+    query[off] = '\0';
+
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid == 0) {
+        cbm_store_t *s = setup_cypher_store();
+        cbm_cypher_result_t r = {0};
+        (void)cbm_cypher_execute(s, query, "test", 0, &r);
+        cbm_cypher_result_free(&r);
+        cbm_store_close(s);
+        _exit(0); /* reached only when eval did NOT overflow */
+    }
+    free(query);
+    ASSERT_TRUE(pid > 0);
+    int status = 0;
+    (void)waitpid(pid, &status, 0);
+    if (WIFSIGNALED(status)) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "flat chain killed by signal %d — eval_expr stack overflow",
+                 WTERMSIG(status));
+        FAIL(msg);
+    }
+    ASSERT_TRUE(WIFEXITED(status));
+    /* ASan _exit(1)s on error WITHOUT raising a signal, so WIFSIGNALED misses it;
+     * a bounded (fixed) child always _exit(0)s, so a nonzero exit means the guard failed. */
+    ASSERT_EQ(WEXITSTATUS(status), 0);
+    PASS();
+#endif
+}
+
+/* Runs cbm_cypher_execute on a caller-created (small-stack) thread so the
+ * nested-flat red-case's deep eval spine overflows deterministically. See the
+ * TEST comment below for why the thread — not the main thread — is the right
+ * harness. The query pointer is the child's own copy (fork COW); the parent's
+ * free() after fork does not touch it. */
+static void *nested_eval_small_stack_thread(void *arg) {
+    char *query = (char *)arg;
+    cbm_store_t *s = setup_cypher_store();
+    cbm_cypher_result_t r = {0};
+    (void)cbm_cypher_execute(s, query, "test", 0, &r);
+    cbm_cypher_result_free(&r);
+    cbm_store_close(s);
+    return NULL;
+}
+
+/* H2 (nested+flat EVAL path): the per-chain term cap and the per-nesting depth
+ * cap MULTIPLY. A WHERE built as deeply nested parens, each level carrying a full
+ * (but individually legal, <=256-term) AND/OR chain whose FIRST/deepest term is
+ * the next nesting level, trips NEITHER cap (every chain <=256, nesting <=256)
+ * yet builds a left-deep tree many thousands of nodes tall at a SHALLOW parse
+ * depth (parse recurses only `levels` deep; the chains grow the tree
+ * horizontally/iteratively). eval_expr then recurses that many frames deep at
+ * EVALUATION time -> stack overflow (the same deep tree also defeats expr_free's
+ * manual stack and hits its recursive fallback). The per-parse TOTAL node budget
+ * (CYPHER_MAX_EXPR_NODES) is the load-bearing fix: it caps total construction, so
+ * tree height (<= node count) is bounded and every walker stays within the stack.
+ *
+ * Harness note (f8b): eval is run on a deliberately SMALL-stack pthread
+ * (NESTED_EVAL_STACK), NOT the 8 MB main thread. On the main thread the deepest
+ * caps-respecting tree sits at/below the ~114k-250k crash boundary, so a
+ * main-thread red-by-revert cannot reliably crash. A small stack models the real
+ * worker-thread threat (the f6 reviewer flagged smaller worker stacks) and makes
+ * the red-by-revert deterministic: because tree height (~levels*455) is ~256x the
+ * parse recursion depth (`levels`), a stack on which the deep EVAL overflows still
+ * leaves the shallow parse (green, rejected at the budget) comfortably safe.
+ *
+ * Post-fix the query is rejected at parse when the budget-th node is created ->
+ * clean error -> execute returns error -> thread returns -> child _exit(0).
+ * Pre-fix (budget reverted) the full deep tree is built and eval_expr overflows
+ * the small stack -> child dies (ASan _exit(1) or SIGSEGV) -> FAIL (red-by-revert). */
+#define NESTED_EVAL_STACK (512u * 1024u) /* small worker-sized stack; deep eval overflows it, shallow parse doesn't */
+TEST(cypher_eval_nested_flat_bounded) {
+#ifdef _WIN32
+    SKIP_PLATFORM("fork crash-isolation is POSIX-only; the node budget is platform-agnostic");
+#else
+    /* levels of paren nesting (<= CYPHER_MAX_PARSE_DEPTH); per level a 256-term
+     * AND chain (1 nested-paren term + 255 leaves) plus a 201-term OR chain (the
+     * AND result + 200 leaves) — each chain individually <= 256, so neither the
+     * term cap nor the nesting cap fires, yet levels*(255+200) ~= 29k nodes tall,
+     * far past the 2048 node budget and far past what overflows the small stack.
+     * Parse recurses only `levels` (=64) deep, safe on the small stack in green. */
+    const int levels = 64;
+    const int and_leaves = 255; /* extra AND leaves per level (plus the nested paren = 256 terms) */
+    const int or_leaves = 200;  /* extra OR leaves per level (plus the AND expr = 201 terms) */
+    const int inner_leaves = 200;
+    const char *leaf = "f.name = \"x\"";
+    const char *seg_and = " AND f.name = \"x\"";
+    const char *seg_or = " OR f.name = \"x\"";
+    /* Generous upper bound on the query length. */
+    size_t per_level = 1 /*'('*/ + (size_t)and_leaves * strlen(seg_and) +
+                       (size_t)or_leaves * strlen(seg_or) + 1 /*')'*/;
+    size_t cap = 64 /*MATCH..WHERE*/ + (size_t)levels * per_level +
+                 strlen(leaf) + (size_t)inner_leaves * strlen(seg_and) + 32 /*RETURN*/ + 64;
+    char *query = malloc(cap);
+    ASSERT_NOT_NULL(query);
+    size_t off = 0;
+    off += (size_t)snprintf(query + off, cap - off, "MATCH (f:Function) WHERE ");
+    for (int i = 0; i < levels; i++) {
+        off += (size_t)snprintf(query + off, cap - off, "(");
+    }
+    /* Innermost chain: a plain AND chain of inner_leaves leaves. */
+    off += (size_t)snprintf(query + off, cap - off, "%s", leaf);
+    for (int i = 0; i < inner_leaves - 1; i++) {
+        off += (size_t)snprintf(query + off, cap - off, "%s", seg_and);
+    }
+    /* Close each level, appending that level's trailing AND-leaves then OR-leaves.
+     * The just-closed paren is the FIRST (deepest-left) term of the level's chain,
+     * so heights accumulate across levels. */
+    for (int i = 0; i < levels; i++) {
+        off += (size_t)snprintf(query + off, cap - off, ")");
+        for (int j = 0; j < and_leaves; j++) {
+            off += (size_t)snprintf(query + off, cap - off, "%s", seg_and);
+        }
+        for (int j = 0; j < or_leaves; j++) {
+            off += (size_t)snprintf(query + off, cap - off, "%s", seg_or);
+        }
+    }
+    off += (size_t)snprintf(query + off, cap - off, " RETURN f.name");
+    query[off] = '\0';
+
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid == 0) {
+        /* Run eval on a SMALL-stack thread (models a worker thread). A
+         * >budget-node tree overflows this stack deterministically; the shallow
+         * parse (<= levels deep) stays safe, so the green (rejected) path
+         * completes and the child _exit(0)s. */
+        pthread_attr_t attr;
+        pthread_t th;
+        if (pthread_attr_init(&attr) != 0 ||
+            pthread_attr_setstacksize(&attr, NESTED_EVAL_STACK) != 0 ||
+            pthread_create(&th, &attr, nested_eval_small_stack_thread, query) != 0) {
+            _exit(2); /* harness setup failure — NOT a pass (status != 0 → FAIL) */
+        }
+        (void)pthread_join(th, NULL);
+        (void)pthread_attr_destroy(&attr);
+        _exit(0); /* reached only when execution did NOT overflow the small stack */
+    }
+    free(query);
+    ASSERT_TRUE(pid > 0);
+    int status = 0;
+    (void)waitpid(pid, &status, 0);
+    if (WIFSIGNALED(status)) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "nested+flat killed by signal %d — eval_expr stack overflow",
+                 WTERMSIG(status));
+        FAIL(msg);
+    }
+    ASSERT_TRUE(WIFEXITED(status));
+    /* ASan _exit(1)s on error WITHOUT raising a signal, so WIFSIGNALED misses it;
+     * a bounded (fixed) child always _exit(0)s, so a nonzero exit means the guard failed. */
+    ASSERT_EQ(WEXITSTATUS(status), 0);
     PASS();
 #endif
 }
@@ -2796,4 +3120,10 @@ SUITE(cypher) {
     RUN_TEST(cypher_parse_unwind);
     RUN_TEST(cypher_parse_unwind_var);
     RUN_TEST(cypher_wide_return_projection_bounded);
+    /* Security: memory-safety regression guards (I2 — C1 / H1) */
+    RUN_TEST(cypher_parse_unwind_overflow_bounded);
+    RUN_TEST(cypher_parse_deep_where_bounded);
+    RUN_TEST(cypher_parse_deep_union_bounded);
+    RUN_TEST(cypher_eval_flat_chain_bounded);
+    RUN_TEST(cypher_eval_nested_flat_bounded);
 }

@@ -195,26 +195,16 @@ static void db_path_for_project(const char *project, char *buf, size_t bufsz) {
 /* Return a copy of `url` with any "user[:password]@" userinfo removed from the
  * scheme://authority form, so credentials are never echoed back to the client.
  * scp-style (git@host:path) is returned unchanged: "git" there is a login name,
- * not a secret. malloc'd copy, or NULL when url is NULL. Caller frees. */
+ * not a secret. malloc'd copy, or NULL when url is NULL. Caller frees.
+ * Delegates to the shared cbm_strip_url_userinfo() (foundation/str_util.c), which
+ * splits at the LAST '@' so passwords containing '@' are fully stripped. */
 char *cbm_ui_git_strip_credentials(const char *url) {
     if (!url)
         return NULL;
-    const char *sep = strstr(url, "://");
-    if (!sep)
-        return strdup(url); /* scp-style / opaque — no scheme userinfo to strip */
-    const char *authority = sep + 3;
-    const char *slash = strchr(authority, '/');
-    const char *at = strchr(authority, '@');
-    if (!at || (slash && at > slash))
-        return strdup(url); /* '@' is in the path, not the authority → no creds */
-    size_t prefix = (size_t)(authority - url); /* "scheme://" */
-    const char *rest = at + 1;
-    size_t out_len = prefix + strlen(rest) + 1;
-    char *out = malloc(out_len);
+    char *out = strdup(url);
     if (!out)
         return NULL;
-    memcpy(out, url, prefix);
-    memcpy(out + prefix, rest, strlen(rest) + 1);
+    cbm_strip_url_userinfo(out);
     return out;
 }
 
@@ -687,16 +677,31 @@ static void handle_browse(cbm_http_conn_t *c, const cbm_http_req_t *req) {
         return;
     }
 
+    /* Optional workspace boundary: when CBM_ALLOWED_ROOT is set, refuse to
+     * enumerate a directory that resolves outside it. Mirrors the MCP
+     * index_repository gate (mcp.c) so the HTTP surface honors the same
+     * confinement. Unset by default → behaviour unchanged (opt-in). */
+    const char *allowed_root = getenv("CBM_ALLOWED_ROOT");
+    if (allowed_root && allowed_root[0] && !cbm_path_within_root(allowed_root, path)) {
+        cbm_http_replyf(c, 403, g_cors_json, "{\"error\":\"path outside allowed root\"}");
+        return;
+    }
+
     DIR *dir = opendir(path);
     if (!dir) {
         cbm_http_replyf(c, 403, g_cors_json, "{\"error\":\"cannot open directory\"}");
         return;
     }
 
-    /* Build JSON response */
+    /* Build JSON response. The request path is echoed back into the "path"
+     * field, so JSON-escape it — a directory name containing a quote/backslash
+     * would otherwise break out of the string (JSON injection), exactly as the
+     * sibling dir-name and parent fields are already escaped. */
+    char esc_path[2048];
+    cbm_json_escape(esc_path, (int)sizeof(esc_path), path);
     char buf[32768];
     int pos = 0;
-    http_appendf(buf, sizeof(buf), &pos, "{\"path\":\"%s\",\"dirs\":[", path);
+    http_appendf(buf, sizeof(buf), &pos, "{\"path\":\"%s\",\"dirs\":[", esc_path);
 
     struct dirent *ent;
     int count = 0;
@@ -970,6 +975,44 @@ void cbm_http_server_set_binary_path(const char *path) {
     }
 }
 
+#ifndef _WIN32
+/* Create a private, unpredictable worker-log file and return its path in `buf`.
+ *
+ * The old fixed "/tmp/cbm_index_<pid>.log" path was fully predictable, so a
+ * local attacker could pre-plant a symlink there and the child's freopen("w")
+ * would follow it and truncate an attacker-chosen file with this process's
+ * privileges. mkstemp() creates the file atomically with an unguessable name and
+ * O_EXCL|0600, closing that race; we prefer the per-user XDG_RUNTIME_DIR (mode
+ * 0700) over the world-writable temp dir when it is available. Returns true on
+ * success; on failure the caller degrades to no log capture rather than an
+ * insecure path. */
+static bool make_worker_log_file(char *buf, size_t bufsz) {
+    const char *dir = getenv("XDG_RUNTIME_DIR");
+    if (!dir || !dir[0]) {
+        dir = cbm_tmpdir();
+    }
+    if (!dir || !dir[0]) {
+        dir = "/tmp";
+    }
+    int n = snprintf(buf, bufsz, "%s/cbm_index_XXXXXX", dir);
+    if (n < 0 || (size_t)n >= bufsz) {
+        return false;
+    }
+    int fd = cbm_mkstemp(buf); /* creates O_EXCL, 0600, unpredictable name */
+    if (fd < 0) {
+        return false;
+    }
+    /* Residual window: between this close() and the child's freopen("w")-by-name
+     * the file exists but is not held open. That window is closed by the private,
+     * sticky-bit dir (XDG_RUNTIME_DIR 0700, else sticky /tmp) plus the unguessable,
+     * 0600 mkstemp name — an attacker can neither predict the name nor swap it in a
+     * dir they can't write. freopen() can't take O_NOFOLLOW, so this is the
+     * accepted trade-off. */
+    close(fd); /* child reopens by (now-existing, private) name via freopen */
+    return true;
+}
+#endif
+
 /* Index via subprocess — isolates crashes from the main process. */
 static void *index_thread_fn(void *arg) {
     index_job_t *job = arg;
@@ -1078,21 +1121,32 @@ static void *index_thread_fn(void *arg) {
     CloseHandle(pi.hThread);
     (void)DeleteFileA(log_file);
 #else
-    snprintf(log_file, sizeof(log_file), "/tmp/cbm_index_%d.log", (int)getpid());
+    if (!make_worker_log_file(log_file, sizeof(log_file))) {
+        /* Degrade to no log capture rather than a predictable, attackable path. */
+        log_file[0] = '\0';
+        cbm_log_warn("ui.index.fork.logfile err=mkstemp_failed");
+    }
 
-    cbm_log_info("ui.index.fork", "bin", bin, "log", log_file);
+    cbm_log_info("ui.index.fork", "bin", bin, "log", log_file[0] ? log_file : "(none)");
 
     pid_t child_pid = fork();
     if (child_pid < 0) {
         snprintf(job->error_msg, sizeof(job->error_msg), "fork failed");
         atomic_store(&job->status, 3);
+        if (log_file[0]) {
+            (void)unlink(log_file);
+        }
         return NULL;
     }
     job->child_pid = child_pid;
 
     if (child_pid == 0) {
-        FILE *lf = freopen(log_file, "w", stderr);
-        (void)lf;
+        /* Only redirect when we have a real file: a failed freopen() would close
+         * stderr outright, so guard it and leave the inherited stderr otherwise. */
+        if (log_file[0]) {
+            FILE *lf = freopen(log_file, "w", stderr);
+            (void)lf;
+        }
         freopen("/dev/null", "w", stdout);
         execl(bin, bin, "cli", "--index-worker", "index_repository", json_arg, (char *)NULL);
         _exit(127);
@@ -1130,7 +1184,9 @@ static void *index_thread_fn(void *arg) {
     waitpid(child_pid, &wstatus, 0);
     int exit_code = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
 
-    (void)unlink(log_file);
+    if (log_file[0]) {
+        (void)unlink(log_file);
+    }
 #endif
 
     if (exit_code != 0) {
@@ -1174,6 +1230,17 @@ static void handle_index_start(cbm_http_conn_t *c, const cbm_http_req_t *req) {
         return;
     }
 
+    /* Optional workspace boundary: when CBM_ALLOWED_ROOT is set, refuse to
+     * index a path that resolves outside it. Mirrors the MCP index_repository
+     * gate (mcp.c) so the HTTP surface honors the same confinement. Unset by
+     * default → behaviour unchanged (opt-in). */
+    const char *allowed_root = getenv("CBM_ALLOWED_ROOT");
+    if (allowed_root && allowed_root[0] && !cbm_path_within_root(allowed_root, rpath)) {
+        yyjson_doc_free(doc);
+        cbm_http_replyf(c, 403, g_cors_json, "{\"error\":\"root_path outside allowed root\"}");
+        return;
+    }
+
     /* Find free job slot */
     int slot = -1;
     for (int i = 0; i < MAX_INDEX_JOBS; i++) {
@@ -1206,8 +1273,10 @@ static void handle_index_start(cbm_http_conn_t *c, const cbm_http_req_t *req) {
     }
     cbm_thread_detach(&tid); /* Don't leak thread handle */
 
+    char esc_path[2048];
+    cbm_json_escape(esc_path, (int)sizeof(esc_path), job->root_path);
     cbm_http_replyf(c, 202, g_cors_json, "{\"status\":\"indexing\",\"slot\":%d,\"path\":\"%s\"}",
-                    slot, job->root_path);
+                    slot, esc_path);
 }
 
 /* GET /api/index-status — returns status of all index jobs */
@@ -1221,9 +1290,16 @@ static void handle_index_status(cbm_http_conn_t *c) {
         if (pos > 1)
             buf[pos++] = ',';
         const char *ss = st == 1 ? "indexing" : st == 2 ? "done" : "error";
+        /* Escape the echoed root_path and error_msg — both are attacker-influenced
+         * (a crafted repo path / a path baked into an error string) and must not
+         * be able to break out of their JSON string values. */
+        char esc_path[2048];
+        char esc_err[512];
+        cbm_json_escape(esc_path, (int)sizeof(esc_path), g_index_jobs[i].root_path);
+        cbm_json_escape(esc_err, (int)sizeof(esc_err), st == 3 ? g_index_jobs[i].error_msg : "");
         http_appendf(buf, sizeof(buf), &pos,
                      "{\"slot\":%d,\"status\":\"%s\",\"path\":\"%s\",\"error\":\"%s\"}", i, ss,
-                     g_index_jobs[i].root_path, st == 3 ? g_index_jobs[i].error_msg : "");
+                     esc_path, esc_err);
     }
     buf[pos++] = ']';
     buf[pos] = '\0';
@@ -1639,9 +1715,11 @@ static void dispatch_request(cbm_http_server_t *srv, cbm_http_conn_t *c,
     /* DNS-rebinding / cross-site guard: the server binds to loopback only, so a
      * request carrying any non-loopback Host was routed here under a foreign
      * name (a rebinding DNS record, a proxy) and must be refused before it can
-     * reach a state-changing endpoint. A bare request with no Host header
-     * (HTTP/1.0 local tooling) is still allowed. */
-    if (req->host[0] != '\0' && !host_is_loopback(req->host)) {
+     * reach a state-changing endpoint. Fail closed: any Host we cannot
+     * positively confirm as loopback is refused — including an absent Host and
+     * an oversize Host that copy_header_value() coerced to empty (which would
+     * otherwise bypass the check). host_is_loopback("") is already false. */
+    if (!host_is_loopback(req->host)) {
         cbm_http_replyf(c, 403, g_cors, "%s", "{\"error\":\"forbidden host\"}");
         return;
     }

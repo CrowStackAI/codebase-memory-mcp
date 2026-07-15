@@ -834,8 +834,17 @@ static void r_push_import(CBMExtractCtx *ctx, const char *raw) {
     cbm_imports_push(&ctx->result->imports, a, imp);
 }
 
+// Bound the R AST-walk depth so a hostile deeply-nested source file cannot
+// exhaust the indexing worker's stack (SIGSEGV on untrusted repo input). R
+// import calls live at shallow depth; 128 is far beyond any real nesting yet
+// well under the stack limit.
+enum { CBM_R_IMPORT_MAX_DEPTH = 128 };
+
 // Recursively scan R for import-producing calls.
-static void r_collect_imports(CBMExtractCtx *ctx, TSNode node) { // NOLINT(misc-no-recursion)
+static void r_collect_imports(CBMExtractCtx *ctx, TSNode node, int depth) { // NOLINT(misc-no-recursion)
+    if (depth > CBM_R_IMPORT_MAX_DEPTH) {
+        return;
+    }
     if (strcmp(ts_node_type(node), "call") == 0) {
         TSNode fn = ts_node_child_by_field_name(node, TS_FIELD("function"));
         TSNode args = ts_node_child_by_field_name(node, TS_FIELD("arguments"));
@@ -888,12 +897,12 @@ static void r_collect_imports(CBMExtractCtx *ctx, TSNode node) { // NOLINT(misc-
     }
     uint32_t n = ts_node_named_child_count(node);
     for (uint32_t i = 0; i < n; i++) {
-        r_collect_imports(ctx, ts_node_named_child(node, i));
+        r_collect_imports(ctx, ts_node_named_child(node, i), depth + 1);
     }
 }
 
 static void parse_r_imports(CBMExtractCtx *ctx) {
-    r_collect_imports(ctx, ctx->root);
+    r_collect_imports(ctx, ctx->root, 0);
 }
 
 // --- Generic import parsing for languages with simple import_declaration ---
@@ -996,22 +1005,37 @@ static void parse_kotlin_imports(CBMExtractCtx *ctx) {
     ts_tree_cursor_delete(&cursor);
 }
 
-// Find the first descendant node of `type` (DFS, pre-order). Returns true and
-// writes *out on the first match. Shared by the Dart/Zig import parsers, whose
-// URI/string is nested several levels below the import node.
-static bool find_first_descendant_of(TSNode node, const char *type, // NOLINT(misc-no-recursion)
-                                     TSNode *out) {
+// Bound the descendant-search DFS depth so a hostile deeply-nested subtree
+// (untrusted repo input) cannot exhaust the indexing worker's stack. Import
+// URIs/strings sit only a few levels below the import/call node; 256 is far
+// beyond any real nesting. Mirrors extract_defs.c's find_first_descendant_by_kind
+// depth-bounding pattern.
+enum { CBM_IMPORT_DESCENDANT_MAX_DEPTH = 256 };
+
+static bool find_first_descendant_of_d(TSNode node, const char *type, // NOLINT(misc-no-recursion)
+                                       TSNode *out, int max_depth) {
+    if (max_depth < 0 || ts_node_is_null(node)) {
+        return false;
+    }
     if (strcmp(ts_node_type(node), type) == 0) {
         *out = node;
         return true;
     }
     uint32_t n = ts_node_named_child_count(node);
     for (uint32_t i = 0; i < n; i++) {
-        if (find_first_descendant_of(ts_node_named_child(node, i), type, out)) {
+        if (find_first_descendant_of_d(ts_node_named_child(node, i), type, out, max_depth - 1)) {
             return true;
         }
     }
     return false;
+}
+
+// Find the first descendant node of `type` (DFS, pre-order). Returns true and
+// writes *out on the first match. Shared by the Dart/Zig import parsers, whose
+// URI/string is nested several levels below the import node. Depth-bounded via
+// the recursive helper above.
+static bool find_first_descendant_of(TSNode node, const char *type, TSNode *out) {
+    return find_first_descendant_of_d(node, type, out, CBM_IMPORT_DESCENDANT_MAX_DEPTH);
 }
 
 // --- Dart imports ---

@@ -93,4 +93,24 @@ describe("NodeDetailPanel code preview + deep-link", () => {
     expect(link.getAttribute("rel")).toBe("noopener noreferrer");
     expect(link.getAttribute("target")).toBe("_blank");
   });
+
+  it("refuses a non-https blob_base (javascript:/data: guard) — no anchor rendered", () => {
+    for (const scheme of ["javascript:alert(1)", "data:text/html,<script>1</script>"]) {
+      const { unmount } = render(
+        <NodeDetailPanel
+          node={NODE}
+          allNodes={[NODE]}
+          allEdges={[]}
+          project="demo"
+          repoInfo={{ ...REPO, blob_base: scheme }}
+          onClose={() => {}}
+          onNavigate={() => {}}
+        />,
+      );
+      /* The client-side scheme guard drops the URL, so the deep-link anchor
+         is never emitted (guarding against a backend scheme regression). */
+      expect(screen.queryByRole("link", { name: /Open on GitHub/ })).toBeNull();
+      unmount();
+    }
+  });
 });

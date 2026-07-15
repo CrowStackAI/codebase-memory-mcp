@@ -87,6 +87,21 @@ echo "Checked: $CHECKED files"
 [[ $MISSING -gt 0 ]] && echo "Missing: $MISSING files"
 [[ $UNEXPECTED -gt 0 ]] && echo "New (untracked): $UNEXPECTED files"
 
+# A file listed in the manifest that can't be found is an integrity failure,
+# not a silent skip — otherwise a broken/empty verify run passes vacuously.
+if [[ $MISSING -gt 0 ]]; then
+    echo "BLOCKED: $MISSING manifest file(s) missing — cannot verify integrity"
+    FAIL=1
+fi
+
+# Guard against a vacuous pass: if the manifest exists but nothing was actually
+# hashed, the gate is not doing its job (e.g. broken paths in the manifest).
+if [[ $CHECKED -eq 0 ]]; then
+    echo "BLOCKED: 0 files verified — checksum manifest is empty or broken"
+    echo "  Run: scripts/security-vendored.sh --update"
+    FAIL=1
+fi
+
 # Handle --update flag: regenerate checksums
 # ── Dangerous call scan: vendored code must not contain subprocess calls ───
 
@@ -178,9 +193,12 @@ fi
 if [[ "${1:-}" == "--update" ]]; then
     echo ""
     echo "Updating checksums..."
-    find "$ROOT/vendored" -type f \( -name '*.c' -o -name '*.h' \) | sort | while IFS= read -r f; do
+    # Emit REPO-RELATIVE paths (e.g. vendored/mimalloc/...) so the verify loop's
+    # `full_path="$ROOT/$filepath"` join resolves. Running the hash from $ROOT
+    # makes find print paths relative to the repo root.
+    ( cd "$ROOT" && find vendored -type f \( -name '*.c' -o -name '*.h' \) | sort | while IFS= read -r f; do
         $SHA_CMD "$f"
-    done > "$CHECKSUMS"
+    done ) > "$CHECKSUMS"
     echo "Updated: $CHECKSUMS ($(wc -l < "$CHECKSUMS" | tr -d ' ') files)"
     exit 0
 fi

@@ -4814,6 +4814,46 @@ TEST(envscan_env_file_urls) {
     PASS();
 }
 
+/* A URL whose authority carries user:pass@ credentials must be persisted with
+ * the userinfo stripped — the scanner must never write embedded secrets into a
+ * graph binding value. */
+TEST(envscan_strips_url_userinfo) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_envscan_creds_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("tmpdir");
+
+    write_temp_file(tmpdir, ".env",
+                    "API_URL=https://alice:s3cr3t@api.example.com/v1\n"
+                    /* Password itself contains '@' — must split at the LAST '@'
+                     * before the path, not the first (else "ss@host" leaks). */
+                    "MULTI_URL=https://user:p@ss@host.example.com/v1\n");
+
+    cbm_env_binding_t bindings[32];
+    int count = cbm_scan_project_env_urls(tmpdir, bindings, 32);
+
+    const cbm_env_binding_t *b = find_binding_by_key(bindings, count, "API_URL");
+    ASSERT_NOT_NULL(b);
+    /* Credentials stripped, scheme + host + path preserved. */
+    ASSERT_STR_EQ(b->value, "https://api.example.com/v1");
+    ASSERT_NULL(strstr(b->value, "s3cr3t"));
+    ASSERT_NULL(strstr(b->value, "alice"));
+    ASSERT_NULL(strstr(b->value, "@"));
+
+    /* Double-'@' credential: the whole userinfo must be dropped, leaving exactly
+     * scheme + host + path with no residual "ss@" / "p@ss" / leading '@'. */
+    const cbm_env_binding_t *m = find_binding_by_key(bindings, count, "MULTI_URL");
+    ASSERT_NOT_NULL(m);
+    ASSERT_STR_EQ(m->value, "https://host.example.com/v1");
+    ASSERT_NULL(strstr(m->value, "user"));
+    ASSERT_NULL(strstr(m->value, "p@ss"));
+    ASSERT_NULL(strstr(m->value, "ss@"));
+    ASSERT_NULL(strstr(m->value, "@"));
+
+    th_rmtree(tmpdir);
+    PASS();
+}
+
 TEST(envscan_toml_urls) {
     char tmpdir[256];
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_envscan_toml_XXXXXX");
@@ -6856,6 +6896,7 @@ SUITE(pipeline) {
     RUN_TEST(envscan_dockerfile_env_urls);
     RUN_TEST(envscan_shell_env_urls);
     RUN_TEST(envscan_env_file_urls);
+    RUN_TEST(envscan_strips_url_userinfo);
     RUN_TEST(envscan_toml_urls);
     RUN_TEST(envscan_yaml_urls);
     RUN_TEST(envscan_terraform_urls);
