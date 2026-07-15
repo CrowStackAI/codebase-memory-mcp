@@ -90,13 +90,13 @@ function LogViewer() {
   useEffect(() => {
     const poll = setInterval(async () => {
       try {
-        const res = await fetch("/api/logs?lines=200");
+        const res = await fetch(`${import.meta.env.BASE_URL}api/logs?lines=200`);
         const data = await res.json();
         setLines(data.lines ?? []);
       } catch { /* ignore */ }
     }, 2000);
     /* Initial fetch */
-    fetch("/api/logs?lines=200").then(r => r.json()).then(d => setLines(d.lines ?? [])).catch(() => {});
+    fetch(`${import.meta.env.BASE_URL}api/logs?lines=200`).then(r => r.json()).then(d => setLines(d.lines ?? [])).catch(() => {});
     return () => clearInterval(poll);
   }, []);
 
@@ -142,7 +142,7 @@ export function ControlTab() {
 
   const fetchProcesses = useCallback(async () => {
     try {
-      const res = await fetch("/api/processes");
+      const res = await fetch(`${import.meta.env.BASE_URL}api/processes`);
       const data = await res.json();
       setProcesses(data.processes ?? []);
       setSelfMetrics({
@@ -162,7 +162,7 @@ export function ControlTab() {
   const killProcess = useCallback(async (pid: number) => {
     if (!confirm(t.control.killConfirm(pid))) return;
     try {
-      await fetch("/api/process-kill", {
+      await fetch(`${import.meta.env.BASE_URL}api/process-kill`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ pid }),

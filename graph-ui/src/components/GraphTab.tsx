@@ -197,7 +197,7 @@ export function GraphTab({ project }: GraphTabProps) {
       return;
     }
     let cancelled = false;
-    fetch(`/api/repo-info?project=${encodeURIComponent(project)}`)
+    fetch(`${import.meta.env.BASE_URL}api/repo-info?project=${encodeURIComponent(project)}`)
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (!cancelled && d && !d.error) setRepoInfo(d as RepoInfo);

@@ -38,7 +38,7 @@ export async function fetchLayout(
   onProgress?: (progress: LoadProgress) => void,
 ): Promise<GraphData> {
   const params = new URLSearchParams({ project, max_nodes: String(maxNodes) });
-  const res = await fetch(`/api/layout?${params}`);
+  const res = await fetch(`${import.meta.env.BASE_URL}api/layout?${params}`);
 
   if (!res.ok) {
     const body = await res.json().catch(() => ({ error: res.statusText }));

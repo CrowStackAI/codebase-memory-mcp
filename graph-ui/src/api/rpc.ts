@@ -16,7 +16,7 @@ export async function callTool<T = unknown>(
   name: string,
   args: Record<string, unknown> = {},
 ): Promise<T> {
-  const res = await fetch("/rpc", {
+  const res = await fetch(`${import.meta.env.BASE_URL}rpc`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({

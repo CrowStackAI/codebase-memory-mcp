@@ -169,7 +169,7 @@ function loadUiLanguage(): Promise<UiLanguage> {
   if (languageLoaded) return Promise.resolve(cachedLanguage);
   if (languageRequest) return languageRequest;
 
-  languageRequest = fetch("/api/ui-config")
+  languageRequest = fetch(`${import.meta.env.BASE_URL}api/ui-config`)
     .then((r) => r.json())
     .then((data) => detectLanguage(null, data?.lang))
     .catch(() => detectLanguage(navigator.language))

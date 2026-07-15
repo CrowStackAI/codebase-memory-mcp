@@ -16,7 +16,7 @@ function HealthDot({ name }: { name: string }) {
   const [info, setInfo] = useState("");
 
   useEffect(() => {
-    fetch(`/api/project-health?name=${encodeURIComponent(name)}`)
+    fetch(`${import.meta.env.BASE_URL}api/project-health?name=${encodeURIComponent(name)}`)
       .then((r) => r.json())
       .then((d) => {
         setStatus(d.status ?? "corrupt");
@@ -75,7 +75,7 @@ function AdrButton({ project }: { project: string }) {
 
   const fetchAdr = useCallback(async () => {
     try {
-      const res = await fetch(`/api/adr?project=${encodeURIComponent(project)}`);
+      const res = await fetch(`${import.meta.env.BASE_URL}api/adr?project=${encodeURIComponent(project)}`);
       const data = await res.json();
       setHasAdr(data.has_adr ?? false);
       if (data.content) setContent(data.content);
@@ -88,7 +88,7 @@ function AdrButton({ project }: { project: string }) {
   const save = async () => {
     setSaving(true);
     try {
-      await fetch("/api/adr", {
+      await fetch(`${import.meta.env.BASE_URL}api/adr`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ project, content }),
@@ -189,7 +189,7 @@ function CreateIndexModal({ onClose, onCreated }: { onClose: () => void; onCreat
     setError(null);
     try {
       const q = path ? `?path=${encodeURIComponent(path)}` : "";
-      const res = await fetch(`/api/browse${q}`);
+      const res = await fetch(`${import.meta.env.BASE_URL}api/browse${q}`);
       const data = await res.json();
       if (data.error) throw new Error(data.error);
       lastBrowsedRef.current = data.path ?? "";
@@ -234,7 +234,7 @@ function CreateIndexModal({ onClose, onCreated }: { onClose: () => void; onCreat
     try {
       const body: { root_path: string; project_name?: string } = { root_path: path };
       if (projectName.trim()) body.project_name = projectName.trim();
-      const res = await fetch("/api/index", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const res = await fetch(`${import.meta.env.BASE_URL}api/index`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error ?? "Failed");
       onCreated(); onClose();
@@ -435,7 +435,7 @@ export function IndexProgress({ onDone }: { onDone: () => void }) {
     if (!hasActive) return;
     const poll = setInterval(async () => {
       try {
-        const data = await (await fetch("/api/index-status")).json();
+        const data = await (await fetch(`${import.meta.env.BASE_URL}api/index-status`)).json();
         setJobs(data);
         const stillIndexing = data.some((j: { status: string }) => j.status === "indexing");
         /* Empty list = job not visible: the backend keeps finished jobs listed
@@ -514,7 +514,7 @@ export function StatsTab({ onSelectProject }: StatsTabProps) {
 
   const deleteProject = useCallback(async (name: string) => {
     if (!confirm(t.projects.deleteConfirm(name))) return;
-    try { await fetch(`/api/project?name=${encodeURIComponent(name)}`, { method: "DELETE" }); refresh(); } catch { /* */ }
+    try { await fetch(`${import.meta.env.BASE_URL}api/project?name=${encodeURIComponent(name)}`, { method: "DELETE" }); refresh(); } catch { /* */ }
   }, [refresh, t.projects]);
 
   return (
