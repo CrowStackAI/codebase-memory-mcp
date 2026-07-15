@@ -66,3 +66,11 @@ graph-ui/.npm-cache-local/
 # Python bytecode from tests/windows/ harness
 __pycache__/
 *.pyc
+
+# Build byproducts of the --with-ui embed step (regenerated every build; not
+# source). Untracked here deliberately by our fork — see
+# brain-agent/runbooks/update-codebase-memory-mcp.md #6 for why: a tracked
+# build artifact left the sync script's dirty-tree guard vulnerable to an
+# interrupted build blocking all future syncs.
+graph-ui/tsconfig.tsbuildinfo
+src/ui/embedded_assets.c
