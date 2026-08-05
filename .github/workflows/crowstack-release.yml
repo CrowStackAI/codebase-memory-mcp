@@ -24,11 +24,13 @@ on:
     tags:
       - "v*"
 
-# LOAD-BEARING: the fork's default GITHUB_TOKEN is read-only
-# (default_workflow_permissions: read), so creating a Release needs an explicit
-# contents: write grant here — do NOT rely on the default.
+# The org locks the default GITHUB_TOKEN to read-only and repos can't override it,
+# so this workflow does NOT create the Release (which would need contents: write).
+# It only builds + uploads artifacts (which work under the read-only default); the
+# Release is created out-of-band by a token that already has contents: write
+# (`gh release create` from a maintainer box). See D3/T3.3.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-and-release:
@@ -76,14 +78,18 @@ jobs:
       # is no separate -ui output. So build the standard binary first and stage it
       # under dist/ BEFORE the UI build wipes build/c.
       - name: Build standard static binary
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          scripts/build.sh CC=gcc CXX=g++ STATIC=1
+          scripts/build.sh --version "$TAG" CC=gcc CXX=g++ STATIC=1
           mkdir -p dist
           cp build/c/codebase-memory-mcp dist/codebase-memory-mcp
 
       - name: Build UI static binary
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          scripts/build.sh --with-ui CC=gcc CXX=g++ STATIC=1
+          scripts/build.sh --with-ui --version "$TAG" CC=gcc CXX=g++ STATIC=1
           cp build/c/codebase-memory-mcp dist/codebase-memory-mcp-ui
 
       - name: Verify both binaries are static
@@ -110,23 +116,17 @@ jobs:
           sha256sum codebase-memory-mcp codebase-memory-mcp-ui > checksums.txt
           cat checksums.txt
 
-      # Publish via the `gh` CLI (no third-party action). Idempotent: create the
-      # release if the tag is new, otherwise clobber-upload onto the existing one.
-      # gh runs from the repo checkout so it resolves the owner/repo automatically.
-      - name: Publish GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.tag.outputs.tag }}
-        run: |
-          ASSETS="dist/codebase-memory-mcp dist/codebase-memory-mcp-ui dist/checksums.txt"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG exists — uploading assets with --clobber"
-            gh release upload "$TAG" $ASSETS --clobber
-          else
-            echo "Creating release $TAG at $GITHUB_SHA"
-            gh release create "$TAG" \
-              --target "$GITHUB_SHA" \
-              --title "$TAG" \
-              --notes "Prebuilt static CBM binaries (amd64, gcc -static) for $TAG." \
-              $ASSETS
-          fi
+      # Upload the built binaries + checksums as a workflow artifact. This needs only
+      # the read-only default token (artifact upload uses the Actions runtime token,
+      # not `contents`). A maintainer box downloads this artifact and creates the
+      # GitHub Release out-of-band (its `gh` token has contents: write). See D3/T3.3.
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cbm-static-binaries
+          path: |
+            dist/codebase-memory-mcp
+            dist/codebase-memory-mcp-ui
+            dist/checksums.txt
+          retention-days: 7
+          if-no-files-found: error
