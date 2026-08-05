@@ -1,0 +1,132 @@
+# crowstack-release — build the two prebuilt STATIC Linux binaries and publish
+# them on a GitHub Release for this fork. Consumers (the CrowStack fleet installer)
+# `gh release download` a single raw binary instead of compiling CBM (~50 min) on
+# every box.
+#
+# This is a trimmed, standalone workflow — NOT the upstream heavyweight release.yml
+# (npm/pypi/cosign/virustotal). It mirrors ONLY the `build-linux-portable` job from
+# _build.yml (amd64, gcc -static), plus a raw-binary GitHub Release step via the
+# `gh` CLI (no third-party marketplace action — the fork just did supply-chain
+# hardening).
+name: crowstack-release
+
+on:
+  # Manual dispatch produces the first Release (or re-publishes a tag).
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.9.0)"
+        required: true
+        type: string
+        default: v0.9.0
+  # Pushing a v* tag auto-publishes (e.g. `git push origin v0.9.1`).
+  push:
+    tags:
+      - "v*"
+
+# LOAD-BEARING: the fork's default GITHUB_TOKEN is read-only
+# (default_workflow_permissions: read), so creating a Release needs an explicit
+# contents: write grant here — do NOT rely on the default.
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      # For a v* tag push this checks out the tag commit; for workflow_dispatch it
+      # checks out the branch the dispatch ran on. GITHUB_SHA (used as the release
+      # --target below) is that checked-out commit.
+      - uses: actions/checkout@v4
+
+      # Static link needs libz.a; zlib1g-dev provides it (Makefile.cbm links -lz).
+      # gcc/g++/binutils(strip) are preinstalled on ubuntu-24.04.
+      - name: Install build deps
+        run: sudo apt-get update && sudo apt-get install -y zlib1g-dev
+
+      # The UI build (scripts/build.sh --with-ui -> `frontend` target) runs
+      # `npm ci && npm run build` in graph-ui/, so Node is required. Matches the
+      # node-version _build.yml uses.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Resolve release tag
+        id: tag
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "ERROR: could not resolve a release tag" >&2
+            exit 1
+          fi
+          echo "Resolved release tag: $TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      # scripts/build.sh runs `rm -rf build/c` on every invocation, and BOTH the
+      # standard and UI builds emit the SAME path build/c/codebase-memory-mcp — there
+      # is no separate -ui output. So build the standard binary first and stage it
+      # under dist/ BEFORE the UI build wipes build/c.
+      - name: Build standard static binary
+        run: |
+          scripts/build.sh CC=gcc CXX=g++ STATIC=1
+          mkdir -p dist
+          cp build/c/codebase-memory-mcp dist/codebase-memory-mcp
+
+      - name: Build UI static binary
+        run: |
+          scripts/build.sh --with-ui CC=gcc CXX=g++ STATIC=1
+          cp build/c/codebase-memory-mcp dist/codebase-memory-mcp-ui
+
+      - name: Verify both binaries are static
+        run: |
+          for bin in dist/codebase-memory-mcp dist/codebase-memory-mcp-ui; do
+            file "$bin"
+            if ldd "$bin" 2>&1 | grep -q 'not a dynamic executable' \
+               || ldd "$bin" 2>&1 | grep -q 'statically linked'; then
+              echo "OK: $bin is statically linked"
+            else
+              echo "ERROR: $bin is NOT statically linked" >&2
+              exit 1
+            fi
+          done
+
+      # strip AFTER the static check, BEFORE checksums (strip changes the bytes, so
+      # checksums must cover the exact uploaded artifacts).
+      - name: Strip binaries
+        run: strip dist/codebase-memory-mcp dist/codebase-memory-mcp-ui
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum codebase-memory-mcp codebase-memory-mcp-ui > checksums.txt
+          cat checksums.txt
+
+      # Publish via the `gh` CLI (no third-party action). Idempotent: create the
+      # release if the tag is new, otherwise clobber-upload onto the existing one.
+      # gh runs from the repo checkout so it resolves the owner/repo automatically.
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          ASSETS="dist/codebase-memory-mcp dist/codebase-memory-mcp-ui dist/checksums.txt"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG exists — uploading assets with --clobber"
+            gh release upload "$TAG" $ASSETS --clobber
+          else
+            echo "Creating release $TAG at $GITHUB_SHA"
+            gh release create "$TAG" \
+              --target "$GITHUB_SHA" \
+              --title "$TAG" \
+              --notes "Prebuilt static CBM binaries (amd64, gcc -static) for $TAG." \
+              $ASSETS
+          fi
