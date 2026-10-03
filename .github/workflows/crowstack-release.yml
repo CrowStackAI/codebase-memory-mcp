@@ -1,13 +1,22 @@
-# crowstack-release — build the two prebuilt STATIC Linux binaries and publish
-# them on a GitHub Release for this fork. Consumers (the CrowStack fleet installer)
-# `gh release download` a single raw binary instead of compiling CBM (~50 min) on
-# every box.
+# crowstack-release — build the prebuilt STATIC Linux binaries (one pair PER ARCH)
+# and publish them on a GitHub Release for this fork. Consumers (the CrowStack fleet
+# installer) `gh release download` a single raw binary for THEIR arch instead of
+# compiling CBM (~50 min) on every box.
 #
 # This is a trimmed, standalone workflow — NOT the upstream heavyweight release.yml
 # (npm/pypi/cosign/virustotal). It mirrors ONLY the `build-linux-portable` job from
-# _build.yml (amd64, gcc -static), plus a raw-binary GitHub Release step via the
+# _build.yml — now with its SAME amd64+arm64 matrix (gcc -static on
+# ubuntu-24.04 / ubuntu-24.04-arm) — plus a raw-binary GitHub Release step via the
 # `gh` CLI (no third-party marketplace action — the fork just did supply-chain
 # hardening).
+#
+# WHY A MATRIX: the amd64-only build fails on arm64/Graviton flock boxes with
+# "Exec format error". Each arch leg builds+strips+checksums its own pair and
+# uploads a PER-ARCH-NAMED set so the installer can arch-select the right one:
+#     codebase-memory-mcp-linux-<arch>        — STANDARD binary
+#     codebase-memory-mcp-ui-linux-<arch>     — --with-ui binary
+#     checksums-<arch>.txt                     — `<sha256>␠␠<per-arch-name>` lines
+# (<arch> ∈ {amd64, arm64}).
 name: crowstack-release
 
 on:
@@ -34,7 +43,17 @@ permissions:
 
 jobs:
   build-and-release:
-    runs-on: ubuntu-24.04
+    # One leg per arch. Each produces a PER-ARCH-NAMED pair + checksums; the
+    # maintainer box downloads BOTH legs' artifacts and publishes them together.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
       # For a v* tag push this checks out the tag commit; for workflow_dispatch it
@@ -43,7 +62,7 @@ jobs:
       - uses: actions/checkout@v4
 
       # Static link needs libz.a; zlib1g-dev provides it (Makefile.cbm links -lz).
-      # gcc/g++/binutils(strip) are preinstalled on ubuntu-24.04.
+      # gcc/g++/binutils(strip) are preinstalled on both ubuntu-24.04 images.
       - name: Install build deps
         run: sudo apt-get update && sudo apt-get install -y zlib1g-dev
 
@@ -76,25 +95,29 @@ jobs:
       # scripts/build.sh runs `rm -rf build/c` on every invocation, and BOTH the
       # standard and UI builds emit the SAME path build/c/codebase-memory-mcp — there
       # is no separate -ui output. So build the standard binary first and stage it
-      # under dist/ BEFORE the UI build wipes build/c.
+      # under dist/ (PER-ARCH name) BEFORE the UI build wipes build/c.
       - name: Build standard static binary
         env:
           TAG: ${{ steps.tag.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
         run: |
           scripts/build.sh --version "$TAG" CC=gcc CXX=g++ STATIC=1
           mkdir -p dist
-          cp build/c/codebase-memory-mcp dist/codebase-memory-mcp
+          cp build/c/codebase-memory-mcp "dist/codebase-memory-mcp-linux-${ARCH}"
 
       - name: Build UI static binary
         env:
           TAG: ${{ steps.tag.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
         run: |
           scripts/build.sh --with-ui --version "$TAG" CC=gcc CXX=g++ STATIC=1
-          cp build/c/codebase-memory-mcp dist/codebase-memory-mcp-ui
+          cp build/c/codebase-memory-mcp "dist/codebase-memory-mcp-ui-linux-${ARCH}"
 
       - name: Verify both binaries are static
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
-          for bin in dist/codebase-memory-mcp dist/codebase-memory-mcp-ui; do
+          for bin in "dist/codebase-memory-mcp-linux-${ARCH}" "dist/codebase-memory-mcp-ui-linux-${ARCH}"; do
             file "$bin"
             if ldd "$bin" 2>&1 | grep -q 'not a dynamic executable' \
                || ldd "$bin" 2>&1 | grep -q 'statically linked'; then
@@ -108,25 +131,31 @@ jobs:
       # strip AFTER the static check, BEFORE checksums (strip changes the bytes, so
       # checksums must cover the exact uploaded artifacts).
       - name: Strip binaries
-        run: strip dist/codebase-memory-mcp dist/codebase-memory-mcp-ui
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: strip "dist/codebase-memory-mcp-linux-${ARCH}" "dist/codebase-memory-mcp-ui-linux-${ARCH}"
 
       - name: Generate checksums
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
           cd dist
-          sha256sum codebase-memory-mcp codebase-memory-mcp-ui > checksums.txt
-          cat checksums.txt
+          sha256sum "codebase-memory-mcp-linux-${ARCH}" "codebase-memory-mcp-ui-linux-${ARCH}" \
+            > "checksums-${ARCH}.txt"
+          cat "checksums-${ARCH}.txt"
 
-      # Upload the built binaries + checksums as a workflow artifact. This needs only
-      # the read-only default token (artifact upload uses the Actions runtime token,
-      # not `contents`). A maintainer box downloads this artifact and creates the
-      # GitHub Release out-of-band (its `gh` token has contents: write). See D3/T3.3.
+      # Upload this arch's built binaries + checksums as a workflow artifact. This
+      # needs only the read-only default token (artifact upload uses the Actions
+      # runtime token, not `contents`). A maintainer box downloads BOTH arches'
+      # artifacts and creates the GitHub Release out-of-band (its `gh` token has
+      # contents: write). See D3/T3.3.
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: cbm-static-binaries
+          name: cbm-static-binaries-${{ matrix.arch }}
           path: |
-            dist/codebase-memory-mcp
-            dist/codebase-memory-mcp-ui
-            dist/checksums.txt
+            dist/codebase-memory-mcp-linux-${{ matrix.arch }}
+            dist/codebase-memory-mcp-ui-linux-${{ matrix.arch }}
+            dist/checksums-${{ matrix.arch }}.txt
           retention-days: 7
           if-no-files-found: error
